@@ -1,0 +1,94 @@
+import type { Budget, DayPlan, RouteSegment, TransportMode } from '@/types/protocol';
+import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+
+function estimateModeMetersCost(mode: TransportMode, meters: number): number {
+  const km = Math.max(0, meters) / 1000;
+  if (mode === 'driving') {
+    return Math.max(14, Math.round(10 + km * 2.5));
+  }
+  if (mode === 'subway' || mode === 'transit') {
+    return Math.max(3, Math.round(2 + km * 0.35));
+  }
+  if (mode === 'bus') {
+    return Math.max(2, Math.round(2 + km * 0.22));
+  }
+  return 0;
+}
+
+function estimateSegmentCost(seg: RouteSegment, dayMode: TransportMode): number {
+  const segMode = seg.mode || dayMode;
+  const totalDist = Number.isFinite(seg.distance) ? Math.max(0, seg.distance) : 0;
+
+  if (segMode !== 'driving' && Array.isArray(seg.steps) && seg.steps.length > 1) {
+    const relayDriveMeters = seg.steps
+      .filter((st) => st.kind === 'driving')
+      .reduce((acc, st) => acc + (Number.isFinite(st.distance) ? Math.max(0, st.distance!) : 0), 0);
+    if (relayDriveMeters > 0) {
+      const transitMeters = Math.max(0, totalDist - relayDriveMeters);
+      return (
+        estimateModeMetersCost(segMode, transitMeters) +
+        estimateModeMetersCost('driving', relayDriveMeters)
+      );
+    }
+  }
+
+  return estimateModeMetersCost(segMode, totalDist);
+}
+
+function estimateDayTransportCost(day: DayPlan): number {
+  if (day.stops.length === 0) return 0;
+  const dayMode: TransportMode = day.transportation || 'driving';
+  const segs = day.route_segments ?? [];
+
+  if (segs.length > 0) {
+    return segs.reduce((sum, seg) => sum + estimateSegmentCost(seg, dayMode), 0);
+  }
+
+  if (day.stops.length < 2) {
+    return dayMode === 'driving' ? 20 : dayMode === 'walking' ? 0 : 4;
+  }
+  let approxSum = 0;
+  for (let i = 0; i < day.stops.length - 1; i++) {
+    const a = day.stops[i].location;
+    const b = day.stops[i + 1].location;
+    const d =
+      isValidGcj02(a) && isValidGcj02(b)
+        ? Math.round(estimateDistanceMeters(a, b) * 1.28)
+        : 0;
+    approxSum += estimateModeMetersCost(dayMode, d);
+  }
+  return approxSum;
+}
+
+/**
+ * 边界 #15：本地预算一致性纯函数重算（与后端 computeAuthoritativeBudget 严格对齐，支持枢纽联程分段计费）
+ */
+export function recalculateBudget(days: DayPlan[]): Budget {
+  let totalAttractions = 0;
+  let totalMeals = 0;
+  let totalHotels = 0;
+  let estimatedTransport = 0;
+
+  for (const day of days) {
+    if (day.hotel && Number.isFinite(day.hotel.price_per_night)) {
+      totalHotels += Math.max(0, Math.round(day.hotel.price_per_night));
+    }
+    for (const stop of day.stops) {
+      const safeCost = Number.isFinite(stop.cost) ? Math.max(0, Math.round(stop.cost)) : 0;
+      if (stop.kind === 'meal') {
+        totalMeals += safeCost;
+      } else {
+        totalAttractions += safeCost;
+      }
+    }
+    estimatedTransport += estimateDayTransportCost(day);
+  }
+
+  return {
+    total_attractions: totalAttractions,
+    total_hotels: totalHotels,
+    total_meals: totalMeals,
+    total_transportation: estimatedTransport,
+    total: totalAttractions + totalHotels + totalMeals + estimatedTransport,
+  };
+}

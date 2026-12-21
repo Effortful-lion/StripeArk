@@ -1,0 +1,496 @@
+import type {
+  AMapInfoWindowInstance,
+  AMapMapInstance,
+  AMapMarkerInstance,
+  AMapPolylineInstance,
+  AMapSDK,
+} from '@/types/amap';
+import type { DayPlan, Location, StopItem, TripPlan } from '@/types/protocol';
+import {
+  formatDistance,
+  formatDuration,
+  formatMealLabel,
+  getDayColor,
+} from '@/utils/format';
+import { buildAmapMarkerUri, estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+
+export interface MapControllerCallbacks {
+  onSelectStop: (stop: StopItem, dayIndex: number) => void;
+  onInspectPoi: (poiId: string, stop: StopItem) => void;
+}
+
+interface StopMarkerRecord {
+  marker: AMapMarkerInstance;
+  stop: StopItem;
+  dayIndex: number;
+  orderNumber: number;
+  showDayPrefix: boolean;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export class MapController {
+  private readonly AMap: AMapSDK;
+  private readonly map: AMapMapInstance;
+  private readonly callbacks: MapControllerCallbacks;
+  private readonly infoWindow: AMapInfoWindowInstance;
+
+  private stopRecords = new Map<string, StopMarkerRecord>();
+  private extraOverlays: Array<AMapMarkerInstance | AMapPolylineInstance> = [];
+
+  private lastPlanKey = '';
+  private lastCameraKey = '';
+  private isProgrammaticMove = false;
+  private destroyed = false;
+
+  constructor(
+    AMap: AMapSDK,
+    container: HTMLElement,
+    callbacks: MapControllerCallbacks
+  ) {
+    this.AMap = AMap;
+    this.callbacks = callbacks;
+
+    this.map = new AMap.Map(container, {
+      viewMode: '3D',
+      pitch: 24,
+      zoom: 12,
+      center: [118.589421, 24.908853],
+      mapStyle: 'amap://styles/normal',
+      resizeEnable: true,
+    });
+
+    this.map.addControl(new AMap.Scale());
+    this.map.addControl(new AMap.ToolBar({ position: 'RB' }));
+
+    this.infoWindow = new AMap.InfoWindow({
+      offset: new AMap.Pixel(0, -34),
+      closeWhenClickMap: true,
+    });
+
+    this.bindPopupGlobalDelegate();
+  }
+
+  private bindPopupGlobalDelegate(): void {
+    const win = window as unknown as Record<string, unknown>;
+    win.__onTripInspectStop = (stopId: string) => {
+      const rec = this.stopRecords.get(stopId);
+      if (rec) {
+        this.callbacks.onInspectPoi(rec.stop.poi_id || rec.stop.id, rec.stop);
+      }
+    };
+  }
+
+  /**
+   * 同步最新行程、选中天数与高亮态
+   * - 几何重绘仅跟踪空间点位、交通方式与路段折线签名（排除 updated_at，改门票/时长不闪屏、不关弹窗）
+   * - 镜头自适应仅在行程切换、天数切换或站点/酒店空间点集变化时触发
+   */
+  syncScene(params: {
+    plan: TripPlan | null;
+    activeDayIndex: 'all' | number;
+    selectedStopId: string | null;
+    hoveredStopId: string | null;
+  }): void {
+    if (this.destroyed) return;
+    const { plan, activeDayIndex, selectedStopId, hoveredStopId } = params;
+
+    if (!plan || plan.days.length === 0) {
+      this.clearSceneOverlays();
+      this.lastPlanKey = '';
+      this.lastCameraKey = '';
+      return;
+    }
+
+    const visibleDays: DayPlan[] =
+      activeDayIndex === 'all'
+        ? plan.days
+        : plan.days.filter((d) => d.day_index === activeDayIndex);
+
+    const geometryKey = JSON.stringify({
+      id: plan.plan_id,
+      active: activeDayIndex,
+      days: visibleDays.map((d) => ({
+        di: d.day_index,
+        m: d.transportation,
+        h: d.hotel
+          ? `${d.hotel.name}:${d.hotel.location?.lng},${d.hotel.location?.lat}`
+          : '',
+        s: d.stops.map(
+          (s) => `${s.id}:${s.kind}:${s.name}:${s.location?.lng},${s.location?.lat}`
+        ),
+        r: (d.route_segments ?? []).map(
+          (seg) =>
+            `${seg.from_index}-${seg.to_index}:${seg.mode}:${seg.distance}:${
+              seg.is_straight_fallback ? 'fb' : 'rd'
+            }:${seg.path?.length ?? 0}`
+        ),
+      })),
+    });
+
+    const cameraKey = JSON.stringify({
+      id: plan.plan_id,
+      active: activeDayIndex,
+      pts: visibleDays.map((d) => ({
+        di: d.day_index,
+        h: d.hotel ? `${d.hotel.location?.lng},${d.hotel.location?.lat}` : '',
+        s: d.stops.map((s) => `${s.id}:${s.location?.lng},${s.location?.lat}`),
+      })),
+    });
+
+    if (geometryKey !== this.lastPlanKey) {
+      this.lastPlanKey = geometryKey;
+      this.rebuildGeometry(plan, activeDayIndex);
+      if (cameraKey !== this.lastCameraKey) {
+        this.lastCameraKey = cameraKey;
+        this.fitCurrentScene();
+      }
+    } else {
+      for (const day of visibleDays) {
+        for (const stop of day.stops) {
+          const rec = this.stopRecords.get(stop.id);
+          if (rec) {
+            rec.stop = stop;
+          }
+        }
+      }
+    }
+
+    this.refreshMarkerHighlightStyles(selectedStopId, hoveredStopId);
+  }
+
+  private clearSceneOverlays(): void {
+    this.infoWindow.close();
+    const toRemove: unknown[] = [
+      ...Array.from(this.stopRecords.values()).map((r) => r.marker),
+      ...this.extraOverlays,
+    ];
+    if (toRemove.length > 0) {
+      this.map.remove(toRemove);
+    }
+    this.stopRecords.clear();
+    this.extraOverlays = [];
+  }
+
+  private rebuildGeometry(plan: TripPlan, activeDayIndex: 'all' | number): void {
+    this.clearSceneOverlays();
+
+    const visibleDays: DayPlan[] =
+      activeDayIndex === 'all'
+        ? plan.days
+        : plan.days.filter((d) => d.day_index === activeDayIndex);
+
+    const showDayPrefix = activeDayIndex === 'all' && plan.days.length > 1;
+    const placedPositions: Location[] = [];
+    const batchOverlays: unknown[] = [];
+
+    for (const day of visibleDays) {
+      const color = getDayColor(day.day_index);
+
+      this.buildDayPolylines(day, color.main, batchOverlays);
+
+      if (day.hotel && isValidGcj02(day.hotel.location)) {
+        const hotelMarker = new this.AMap.Marker({
+          position: [day.hotel.location.lng, day.hotel.location.lat],
+          offset: new this.AMap.Pixel(-16, -32),
+          zIndex: 90,
+          title: day.hotel.name,
+          content: `<div style="display:flex;align-items:center;gap:4px;background:#0f172a;color:#fff;padding:4px 8px;border-radius:999px;font-size:11px;font-weight:600;box-shadow:0 4px 10px rgba(15,23,42,0.28);border:1.5px solid #fff;white-space:nowrap;">🏨 <span>${escapeHtml(
+            day.hotel.name.slice(0, 10)
+          )}</span></div>`,
+        });
+        this.extraOverlays.push(hotelMarker);
+        batchOverlays.push(hotelMarker);
+      }
+
+      day.stops.forEach((stop, idx) => {
+        if (!isValidGcj02(stop.location)) return;
+
+        const overlapCount = placedPositions.filter(
+          (p) => estimateDistanceMeters(p, stop.location) < 15
+        ).length;
+        placedPositions.push(stop.location);
+
+        const offsetX = -16 + overlapCount * 14;
+        const offsetY = -34 - overlapCount * 12;
+
+        const marker = new this.AMap.Marker({
+          position: [stop.location.lng, stop.location.lat],
+          offset: new this.AMap.Pixel(offsetX, offsetY),
+          zIndex: 110 + idx,
+          title: stop.name,
+          content: this.renderStopBadgeHtml({
+            stop,
+            dayIndex: day.day_index,
+            orderNumber: idx + 1,
+            showDayPrefix,
+            active: false,
+          }),
+        });
+
+        marker.on('click', () => {
+          this.callbacks.onSelectStop(stop, day.day_index);
+          this.openStopInfoWindow(stop, day, idx);
+        });
+
+        this.stopRecords.set(stop.id, {
+          marker,
+          stop,
+          dayIndex: day.day_index,
+          orderNumber: idx + 1,
+          showDayPrefix,
+        });
+        batchOverlays.push(marker);
+      });
+    }
+
+    if (batchOverlays.length > 0) {
+      this.map.add(batchOverlays);
+    }
+  }
+
+  private buildDayPolylines(
+    day: DayPlan,
+    strokeColor: string,
+    batchOverlays: unknown[]
+  ): void {
+    if (day.stops.length < 2) return;
+
+    for (let i = 0; i < day.stops.length - 1; i++) {
+      const fromStop = day.stops[i];
+      const toStop = day.stops[i + 1];
+      if (!isValidGcj02(fromStop.location) || !isValidGcj02(toStop.location)) {
+        continue;
+      }
+
+      const straightDist = estimateDistanceMeters(fromStop.location, toStop.location);
+      if (straightDist < 15) {
+        continue;
+      }
+
+      const matchedSeg = day.route_segments?.find(
+        (seg) => seg.from_index === i && seg.to_index === i + 1
+      );
+
+      const validPath = (matchedSeg?.path ?? []).filter(isValidGcj02);
+      // 严禁把远距离 2 点保底直线伪装成贴路实线：必须点数 >= 3（或紧邻 < 180m）且未标记 is_straight_fallback
+      const isRealRoadPolyline =
+        !matchedSeg?.is_straight_fallback &&
+        (validPath.length >= 3 || (validPath.length === 2 && straightDist < 180));
+
+      if (isRealRoadPolyline) {
+        const isWalking = (matchedSeg?.mode ?? day.transportation) === 'walking';
+        const poly = new this.AMap.Polyline({
+          path: validPath.map((p) => [p.lng, p.lat]),
+          strokeColor,
+          strokeWeight: isWalking ? 5 : 6,
+          strokeOpacity: 0.9,
+          strokeStyle: isWalking ? 'dashed' : 'solid',
+          strokeDasharray: isWalking ? [10, 6] : undefined,
+          lineJoin: 'round',
+          lineCap: 'round',
+          showDir: !isWalking,
+          zIndex: 60,
+        });
+        this.extraOverlays.push(poly);
+        batchOverlays.push(poly);
+      } else {
+        // 无路网降级或尚未算出真实贴路折线时，统一绘制诚实的灰色半透明虚线（无方向箭头）
+        const fallbackPoly = new this.AMap.Polyline({
+          path: [
+            [fromStop.location.lng, fromStop.location.lat],
+            [toStop.location.lng, toStop.location.lat],
+          ],
+          strokeColor: '#64748b',
+          strokeWeight: 4,
+          strokeOpacity: 0.65,
+          strokeStyle: 'dashed',
+          strokeDasharray: [8, 8],
+          zIndex: 50,
+        });
+        this.extraOverlays.push(fallbackPoly);
+        batchOverlays.push(fallbackPoly);
+      }
+    }
+  }
+
+  private renderStopBadgeHtml(opts: {
+    stop: StopItem;
+    dayIndex: number;
+    orderNumber: number;
+    showDayPrefix: boolean;
+    active: boolean;
+  }): string {
+    const { stop, dayIndex, orderNumber, showDayPrefix, active } = opts;
+    const color = getDayColor(dayIndex);
+    const numText = showDayPrefix ? `D${dayIndex}·${orderNumber}` : String(orderNumber);
+    const icon = stop.kind === 'meal' ? '🍜' : '📍';
+    const scale = active ? 'transform:scale(1.12);' : '';
+    const ring = active
+      ? `box-shadow:0 0 0 4px ${color.light}, 0 8px 18px rgba(15,23,42,0.3);`
+      : 'box-shadow:0 4px 10px rgba(15,23,42,0.22);';
+
+    return `
+      <div style="display:inline-flex;align-items:center;gap:5px;background:${color.main};color:#fff;padding:4px 9px 4px 7px;border-radius:999px;border:2px solid #fff;font-size:12px;font-weight:700;cursor:pointer;transition:transform 0.15s ease;white-space:nowrap;${scale}${ring}">
+        <span style="background:rgba(255,255,255,0.22);padding:1px 6px;border-radius:999px;">${numText}</span>
+        <span>${icon} ${escapeHtml(stop.name.slice(0, 11))}</span>
+      </div>
+    `;
+  }
+
+  private refreshMarkerHighlightStyles(
+    selectedStopId: string | null,
+    hoveredStopId: string | null
+  ): void {
+    for (const [id, rec] of this.stopRecords.entries()) {
+      const isHighlighted = id === selectedStopId || id === hoveredStopId;
+      rec.marker.setContent(
+        this.renderStopBadgeHtml({
+          stop: rec.stop,
+          dayIndex: rec.dayIndex,
+          orderNumber: rec.orderNumber,
+          showDayPrefix: rec.showDayPrefix,
+          active: isHighlighted,
+        })
+      );
+      rec.marker.setzIndex(isHighlighted ? 260 : 110 + rec.orderNumber);
+    }
+  }
+
+  private openStopInfoWindow(stop: StopItem, day: DayPlan, stopIdx: number): void {
+    if (!isValidGcj02(stop.location)) return;
+    const nextSeg = day.route_segments?.find(
+      (s) => s.from_index === stopIdx && s.to_index === stopIdx + 1
+    );
+    const navUri = buildAmapMarkerUri(stop.location, stop.name);
+    const tagText =
+      stop.kind === 'meal' ? formatMealLabel(stop.meal_type) : '精选景点';
+
+    const stepsSummary =
+      nextSeg?.steps && nextSeg.steps.length > 0
+        ? nextSeg.steps
+            .map((st) => {
+              const icon =
+                st.kind === 'subway'
+                  ? '🚇'
+                  : st.kind === 'bus'
+                    ? '🚌'
+                    : st.kind === 'railway'
+                      ? '🚄'
+                      : st.kind === 'driving'
+                        ? '🚗'
+                        : '🚶';
+              const stopsStr = st.from_stop
+                ? `(${st.from_stop}${st.to_stop ? `→${st.to_stop}` : ''})`
+                : '';
+              return `${icon}${escapeHtml(st.label)}${escapeHtml(stopsStr)}`;
+            })
+            .join(' → ')
+        : escapeHtml(nextSeg?.instruction || '');
+
+    const fallbackHtml = nextSeg?.fallback_reason
+      ? `<div style="margin-top:4px;padding:3px 6px;border-radius:5px;background:#fffbeb;border:1px solid #fde68a;font-size:10px;color:#92400e;">⚠️ ${escapeHtml(
+          nextSeg.fallback_reason
+        )}</div>`
+      : '';
+
+    const legHtml = nextSeg
+      ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed #e2e8f0;font-size:11px;color:#475569;">
+          <div><strong>下一程：</strong>${formatDistance(nextSeg.distance)} · 约 ${formatDuration(
+            nextSeg.duration
+          )}</div>
+          ${stepsSummary ? `<div style="margin-top:3px;color:#334155;line-height:1.4;">${stepsSummary}</div>` : ''}
+          ${fallbackHtml}
+        </div>`
+      : '';
+
+    const html = `
+      <div style="min-width:230px;max-width:290px;padding:4px 2px;font-family:system-ui,sans-serif;color:#0f172a;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+          <span style="font-size:11px;font-weight:600;color:#2563eb;background:#eff6ff;padding:2px 7px;border-radius:999px;">Day ${
+            day.day_index
+          } · 第 ${stopIdx + 1} 站 (${tagText})</span>
+          ${
+            stop.rating
+              ? `<span style="font-size:11px;font-weight:600;color:#d97706;">★ ${stop.rating}</span>`
+              : ''
+          }
+        </div>
+        <div style="font-size:14px;font-weight:700;margin-bottom:3px;">${escapeHtml(
+          stop.name
+        )}</div>
+        <div style="font-size:12px;color:#64748b;margin-bottom:5px;">${escapeHtml(
+          stop.address || ''
+        )}</div>
+        <div style="font-size:12px;color:#334155;line-height:1.45;">${escapeHtml(
+          stop.description || ''
+        )}</div>
+        ${legHtml}
+        <div style="display:flex;gap:8px;margin-top:9px;">
+          <button onclick="window.__onTripInspectStop('${escapeHtml(
+            stop.id
+          )}')" style="flex:1;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;cursor:pointer;">详情与实拍图</button>
+          <a href="${navUri}" target="_blank" rel="noopener noreferrer" style="flex:1;text-align:center;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;">高德导航</a>
+        </div>
+      </div>
+    `;
+
+    this.infoWindow.setContent(html);
+    this.infoWindow.open(this.map, [stop.location.lng, stop.location.lat]);
+  }
+
+  focusStop(stopId: string, plan: TripPlan | null): void {
+    if (this.destroyed || !plan) return;
+    const rec = this.stopRecords.get(stopId);
+    if (!rec || !isValidGcj02(rec.stop.location)) return;
+
+    this.isProgrammaticMove = true;
+    this.map.panTo([rec.stop.location.lng, rec.stop.location.lat]);
+    const day = plan.days.find((d) => d.day_index === rec.dayIndex);
+    if (day) {
+      this.openStopInfoWindow(rec.stop, day, rec.orderNumber - 1);
+    }
+    window.setTimeout(() => {
+      this.isProgrammaticMove = false;
+    }, 400);
+  }
+
+  fitCurrentScene(): void {
+    if (this.destroyed) return;
+    const stopOverlays = Array.from(this.stopRecords.values());
+
+    this.isProgrammaticMove = true;
+    if (stopOverlays.length === 1) {
+      const loc = stopOverlays[0].stop.location;
+      if (isValidGcj02(loc)) {
+        this.map.setZoomAndCenter(15, [loc.lng, loc.lat]);
+      }
+    } else if (stopOverlays.length > 1 || this.extraOverlays.length > 0) {
+      const all = [
+        ...stopOverlays.map((r) => r.marker),
+        ...this.extraOverlays,
+      ];
+      this.map.setFitView(all, false, [68, 48, 48, 48], 16);
+    }
+    window.setTimeout(() => {
+      this.isProgrammaticMove = false;
+    }, 450);
+  }
+
+  getIsProgrammaticMove(): boolean {
+    return this.isProgrammaticMove;
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.clearSceneOverlays();
+    this.map.destroy();
+  }
+}

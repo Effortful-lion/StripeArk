@@ -1,0 +1,421 @@
+import React, { useEffect, useState } from 'react';
+import { Calendar, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
+import type { TransportMode, TripPlanRequest } from '@/types/protocol';
+import { useTripStore } from '@/stores/tripStore';
+import {
+  addDaysToDate,
+  clampTravelDays,
+  diffTravelDays,
+  getTodayDateStr,
+  MAX_TRAVEL_DAYS,
+  MIN_TRAVEL_DAYS,
+} from '@/utils/format';
+
+const HOT_CITIES = ['泉州', '杭州', '成都', '西安', '厦门', '北京', '苏州', '重庆'];
+const ACCOMMODATION_OPTIONS = ['经济型酒店', '舒适型酒店', '特色古城民宿', '高档度假酒店'];
+const PREFERENCE_TAGS = [
+  '历史文化',
+  '地道美食',
+  '自然风光',
+  '轻松不特种兵',
+  '室内博物馆',
+  '街巷烟火气',
+  '摄影出片',
+  '亲子友好',
+];
+
+const AMBIGUOUS_MARKER = '请点击你要去的具体位置：';
+
+function parseAmbiguousCandidates(errMsg: string | null): {
+  promptText: string;
+  candidates: string[];
+} | null {
+  if (!errMsg) return null;
+  const idx = errMsg.indexOf(AMBIGUOUS_MARKER);
+  if (idx === -1) return null;
+  const rawPrompt = errMsg.slice(0, idx).replace(/^生成失败：/, '').trim();
+  const rawList = errMsg.slice(idx + AMBIGUOUS_MARKER.length);
+  const candidates = rawList
+    .split('｜')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (candidates.length < 2) return null;
+  return {
+    promptText: rawPrompt || '检测到多个同名地点，请点击确认你要去哪一个：',
+    candidates,
+  };
+}
+
+export const PlanFormModal: React.FC = () => {
+  const isOpen = useTripStore((s) => s.isFormModalOpen);
+  const tripPlan = useTripStore((s) => s.tripPlan);
+  const isGenerating = useTripStore((s) => s.isGeneratingPlan);
+  const stageLabel = useTripStore((s) => s.generatingStageLabel);
+  const planError = useTripStore((s) => s.planError);
+  const useMockMode = useTripStore((s) => s.useMockMode);
+  const healthStatus = useTripStore((s) => s.healthStatus);
+
+  const setFormModalOpen = useTripStore((s) => s.setFormModalOpen);
+  const generatePlan = useTripStore((s) => s.generatePlan);
+  const cancelPlanGeneration = useTripStore((s) => s.cancelPlanGeneration);
+  const toggleMockMode = useTripStore((s) => s.toggleMockMode);
+
+  const today = getTodayDateStr();
+  const initialDays = clampTravelDays(tripPlan?.travel_days || 2);
+  const initialStart =
+    tripPlan?.start_date && tripPlan.start_date >= today ? tripPlan.start_date : today;
+  const [city, setCity] = useState(tripPlan?.city || '泉州');
+  const [startDate, setStartDate] = useState(initialStart);
+  const [travelDays, setTravelDays] = useState(initialDays);
+  const [endDate, setEndDate] = useState(addDaysToDate(initialStart, initialDays - 1));
+  const [transportation, setTransportation] = useState<TransportMode>('driving');
+  const [accommodation, setAccommodation] = useState('舒适型酒店');
+  const [preferences, setPreferences] = useState<string[]>(['历史文化', '地道美食']);
+  const [freeText, setFreeText] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      const safeDays = clampTravelDays(travelDays);
+      const safeStart = startDate || getTodayDateStr();
+      setTravelDays(safeDays);
+      setStartDate(safeStart);
+      setEndDate(addDaysToDate(safeStart, safeDays - 1));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const handleStartDateChange = (nextStart: string) => {
+    setStartDate(nextStart);
+    setEndDate(addDaysToDate(nextStart, travelDays - 1));
+  };
+
+  const handleEndDateChange = (nextEnd: string) => {
+    if (nextEnd < startDate) {
+      setEndDate(startDate);
+      setTravelDays(1);
+      return;
+    }
+    const days = diffTravelDays(startDate, nextEnd);
+    setTravelDays(days);
+    setEndDate(addDaysToDate(startDate, days - 1));
+  };
+
+  const handleDaysChange = (rawDays: number) => {
+    const clamped = clampTravelDays(rawDays);
+    setTravelDays(clamped);
+    setEndDate(addDaysToDate(startDate, clamped - 1));
+  };
+
+  const togglePref = (tag: string) => {
+    setPreferences((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
+  };
+
+  const submitWithCity = async (targetCity: string) => {
+    const cleanCity = targetCity.trim();
+    if (!cleanCity || isGenerating) return;
+
+    const safeDays = clampTravelDays(travelDays);
+    const alignedEnd = addDaysToDate(startDate, safeDays - 1);
+
+    const payload: TripPlanRequest = {
+      city: cleanCity,
+      start_date: startDate,
+      end_date: alignedEnd,
+      travel_days: safeDays,
+      transportation,
+      accommodation,
+      preferences,
+      free_text_input: freeText.trim() || undefined,
+    };
+
+    await generatePlan(payload);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitWithCity(city);
+  };
+
+  const handlePickDisambiguatedCity = (candidateLabel: string) => {
+    const normalizedDest = candidateLabel.replace(/·/g, '').trim();
+    setCity(normalizedDest);
+    void submitWithCity(normalizedDest);
+  };
+
+  const isBackendDisconnected = !healthStatus?.ok;
+  const ambiguousInfo = parseAmbiguousCandidates(planError);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[92vh] overflow-y-auto">
+        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-blue-600" />
+              定制国内旅行路线规划
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              自动检索高德真实景点与地道餐饮，生成按天顺路折线与预算
+            </p>
+          </div>
+          {!isGenerating && (
+            <button
+              type="button"
+              onClick={() => setFormModalOpen(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              title="关闭弹窗"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+          {/* 目的地输入 + 热门快捷城市 */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              目的地（支持国内城市 / 区县 / 古镇景区） *
+            </label>
+            <input
+              type="text"
+              required
+              disabled={isGenerating}
+              value={city}
+              onChange={(e) => setCity(e.target.value)}
+              placeholder="例如：南京、泉州、楼观新镇、沙溪古镇（重名会自动提示选省市）..."
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100"
+            />
+            <div className="flex flex-wrap gap-1.5 mt-2">
+              {HOT_CITIES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => setCity(c)}
+                  className={`px-2.5 py-0.5 rounded-full text-xs transition ${
+                    city === c
+                      ? 'bg-blue-600 text-white font-medium'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 日期与天数双向联动 */}
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                出发日期
+              </label>
+              <div className="relative">
+                <input
+                  type="date"
+                  required
+                  disabled={isGenerating}
+                  value={startDate}
+                  onChange={(e) => handleStartDateChange(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                返程日期
+              </label>
+              <input
+                type="date"
+                required
+                min={startDate}
+                disabled={isGenerating}
+                value={endDate}
+                onChange={(e) => handleEndDateChange(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                天数 ({MIN_TRAVEL_DAYS}~{MAX_TRAVEL_DAYS}天)
+              </label>
+              <div className="flex items-center gap-1">
+                <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <input
+                  type="number"
+                  min={MIN_TRAVEL_DAYS}
+                  max={MAX_TRAVEL_DAYS}
+                  disabled={isGenerating}
+                  value={travelDays}
+                  onChange={(e) => handleDaysChange(Number(e.target.value))}
+                  className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 交通方式与住宿偏好 */}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                主要市内交通
+              </label>
+              <select
+                disabled={isGenerating}
+                value={transportation}
+                onChange={(e) => setTransportation(e.target.value as TransportMode)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="driving">打车 / 自驾（公路实线）</option>
+                <option value="subway">地铁优先（无地铁自动转公交）</option>
+                <option value="bus">纯公交出行（不乘地铁）</option>
+                <option value="walking">步行漫游 Citywalk（虚线步道）</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                住宿档次偏好
+              </label>
+              <select
+                disabled={isGenerating}
+                value={accommodation}
+                onChange={(e) => setAccommodation(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                {ACCOMMODATION_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* 旅行风格标签 */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              旅行偏好标签（可多选）
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {PREFERENCE_TAGS.map((tag) => {
+                const active = preferences.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => togglePref(tag)}
+                    className={`px-3 py-1 rounded-full text-xs border transition ${
+                      active
+                        ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 自由要求 */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              额外定制要求（选填）
+            </label>
+            <textarea
+              rows={2}
+              disabled={isGenerating}
+              value={freeText}
+              onChange={(e) => setFreeText(e.target.value)}
+              placeholder="如：住在西街附近，每天不超过4个点，想吃姜母鸭和石花膏..."
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+
+          {/* 同名多地交互消歧选择卡（0.5 秒前置拦截，点击任一省市立即精准生成） */}
+          {ambiguousInfo && !isGenerating && (
+            <div className="rounded-xl bg-amber-50 border border-amber-300 p-3.5 text-xs text-amber-950 space-y-2.5">
+              <div className="font-semibold text-amber-900">
+                {ambiguousInfo.promptText}请点击确认你要去哪一个：
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {ambiguousInfo.candidates.map((cand) => (
+                  <button
+                    key={cand}
+                    type="button"
+                    onClick={() => handlePickDisambiguatedCity(cand)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white hover:bg-blue-600 text-slate-800 hover:text-white border border-amber-300 hover:border-blue-600 font-semibold shadow-sm transition"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-blue-600 group-hover:text-white shrink-0" />
+                    <span>{cand}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 常规错误反馈与 Mock 备用入口 */}
+          {planError && !ambiguousInfo && (
+            <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700 space-y-2 leading-relaxed">
+              <div>生成失败：{planError}</div>
+              {!useMockMode && (
+                <button
+                  type="button"
+                  onClick={() => void toggleMockMode(true)}
+                  className="inline-flex items-center px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-700 font-semibold hover:bg-red-100/50"
+                >
+                  {isBackendDisconnected
+                    ? '后端服务未连接？一键切至 Mock 演示模式预览'
+                    : '上游接口受限时，可临时切至 Mock 演示模式预览'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 生成中状态条与主动取消 */}
+          {isGenerating ? (
+            <div className="rounded-xl bg-blue-50 border border-blue-200 p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                <span className="text-xs font-medium text-blue-800 truncate">
+                  {stageLabel || '正在规划行程与真实道路折线...'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={cancelPlanGeneration}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-blue-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+              >
+                <StopCircle className="w-3.5 h-3.5 text-red-500" />
+                停止
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {tripPlan && (
+                <button
+                  type="button"
+                  onClick={() => setFormModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100"
+                >
+                  取消
+                </button>
+              )}
+              <button
+                type="submit"
+                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition"
+              >
+                开始生成路线规划
+              </button>
+            </div>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+};

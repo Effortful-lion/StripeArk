@@ -1,0 +1,293 @@
+/**
+ * 国内旅行推荐规划 Agent —— 前后端接口层唯一冻结规范 (Single Source of Truth IDL)
+ *
+ * 全局冻结约定（前后端联调严禁私自改名或增删必填字段）：
+ * 1. 坐标系：全栈统一采用高德地图 GCJ-02（国测局火星坐标系），lng 为经度，lat 为纬度。
+ * 2. 单位规范：
+ *    - 道路距离 distance / total_distance：米 (number)
+ *    - 通行耗时 duration / total_duration：秒 (number)
+ *    - 站点游玩停留时长 visit_duration：分钟 (number)
+ *    - 预算与花费金额 cost / price_per_night / total_*：人民币元 (number)
+ *    - 温度 day_temp / night_temp：摄氏度纯数字 (number，不带 "°C")
+ * 3. 时间格式：
+ *    - 日期 date / start_date / end_date："YYYY-MM-DD"
+ *    - 站点建议到达时间 start_time："HH:mm"（24 小时制）
+ *    - 更新时间戳 updated_at：ISO-8601 字符串
+ * 4. 响应外壳：所有接口统一返回 ApiResponse<T>。
+ *    - 成功：HTTP 200，{ success: true, message: "ok", data: T }
+ *    - 失败：{ success: false, message: "可读错误说明", error_code?: ApiErrorCode, data: null }
+ *
+ * 冻结接口清单（共 7 个）：
+ * [1] GET  /api/health            - 服务、LLM 与高德密钥就绪自检
+ * [2] POST /api/trip/plan         - 表单首次生成完整多日行程（含天气、预算、实拍图与每日真实道路折线）
+ * [3] POST /api/trip/chat         - Agent 对话问答与局部改行程（改完自动重算对应天真实道路折线）
+ * [4] POST /api/map/route         - 前端手动增删/调序站点或切交通方式后，按坐标数组重算真实道路折线与耗时
+ * [5] GET  /api/map/poi           - 按关键词或周边坐标搜索高德真实 POI（手动加站弹窗使用）
+ * [6] GET  /api/map/poi/:poi_id   - 查询单个高德 POI 详情（营业时间、电话、多张实拍图）
+ * [7] GET  /api/map/weather       - 查询城市未来 4 天天气预报
+ */
+
+export const API_ENDPOINTS = {
+  HEALTH: '/api/health',
+  TRIP_PLAN: '/api/trip/plan',
+  TRIP_CHAT: '/api/trip/chat',
+  MAP_ROUTE: '/api/map/route',
+  MAP_POI_SEARCH: '/api/map/poi',
+  MAP_POI_DETAIL: (poiId: string) => `/api/map/poi/${encodeURIComponent(poiId)}`,
+  MAP_WEATHER: '/api/map/weather',
+} as const;
+
+export type ApiErrorCode =
+  | 'INVALID_PARAMS'
+  | 'AMBIGUOUS_DESTINATION'
+  | 'MISSING_CONFIG'
+  | 'AMAP_AUTH_FAILED'
+  | 'AMAP_RATE_LIMIT'
+  | 'AMAP_UPSTREAM_ERROR'
+  | 'LLM_UPSTREAM_ERROR'
+  | 'INTERNAL_ERROR';
+
+export interface ApiResponse<T> {
+  success: boolean;
+  message: string;
+  error_code?: ApiErrorCode | string;
+  data: T | null;
+}
+
+// ==================== 基础地理与枚举类型 ====================
+
+/** 高德 GCJ-02 经纬度坐标 */
+export interface Location {
+  lng: number;
+  lat: number;
+}
+
+/** 出行交通方式：驾车/打车 | 步行 | 地铁优先 | 纯公交 | 综合公共交通(旧数据向后兼容) */
+export type TransportMode = 'driving' | 'walking' | 'subway' | 'bus' | 'transit';
+
+/** 餐饮时段类型 */
+export type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack';
+
+/** 行程站点类别：景点 | 餐饮 */
+export type StopKind = 'attraction' | 'meal';
+
+// ==================== 核心行程与路线领域模型 ====================
+
+/** 分段换乘/接驳子步骤类型 */
+export type RouteStepKind = 'walk' | 'subway' | 'bus' | 'railway' | 'driving';
+
+/** 复杂路线的单跳换乘或接驳步骤明细 */
+export interface RouteTransferStep {
+  kind: RouteStepKind;
+  /** 线路或动作名称（如 "地铁2号线"、"K208路"、"步行 320m"、"D5095次动车"、"打车/自驾"） */
+  label: string;
+  /** 上车站点或进站口（如 "钟楼站 (B口进)"） */
+  from_stop?: string;
+  /** 下车站点或出站口（如 "小寨站 (C口出)"） */
+  to_stop?: string;
+  /** 乘坐站数（如 5） */
+  stop_count?: number;
+  /** 子段距离（米） */
+  distance?: number;
+  /** 子段耗时（秒） */
+  duration?: number;
+}
+
+/**
+ * 相邻两站之间的真实道路路线段
+ * 由后端调用高德路径规划算出，前端直接取 path 渲染 AMap.Polyline 贴路折线
+ */
+export interface RouteSegment {
+  /** 起点在当日 stops 数组中的下标（如 0） */
+  from_index: number;
+  /** 终点在当日 stops 数组中的下标（如 1） */
+  to_index: number;
+  /** 该段实际执行的交通方式（如选了 subway 但无地铁降级为 bus 或远郊降级为 driving） */
+  mode: TransportMode;
+  /** 真实道路距离（米） */
+  distance: number;
+  /** 真实通行耗时（秒） */
+  duration: number;
+  /** 简短通行指引摘要 */
+  instruction?: string;
+  /** 按真实换乘先后顺序排列的分段跳转明细链 */
+  steps?: RouteTransferStep[];
+  /** 当发生跨交通方式自动降级跳转时的明确原因提示 */
+  fallback_reason?: string;
+  /** 是否为无陆路路网覆盖下的两点直线保底（为 true 时前端强制渲染灰色虚线） */
+  is_straight_fallback?: boolean;
+  /** 贴合真实道路的完整折线坐标序列（GCJ-02，按行驶顺序排列） */
+  path: Location[];
+}
+
+/** 单日时间轴上的有序站点（景点与早中晚餐统一编排，确保就餐路线同样顺路可视） */
+export interface StopItem {
+  /** 前端唯一节点 ID（如 "d1_s1"） */
+  id: string;
+  /** 高德 POI ID（如 "B0FFG8..."） */
+  poi_id: string;
+  kind: StopKind;
+  /** 当 kind === 'meal' 时标识早/午/晚/小吃 */
+  meal_type?: MealType;
+  name: string;
+  address: string;
+  location: Location;
+  /** 建议到达时间，格式 "HH:mm" */
+  start_time?: string;
+  /** 建议停留时长（分钟） */
+  visit_duration: number;
+  /** 预估单人花费：门票或人均餐费（元） */
+  cost: number;
+  /** 高德评分（0 ~ 5） */
+  rating?: number;
+  /** 高德 POI 自带实拍首图 URL */
+  image_url?: string;
+  /** 推荐理由、游玩看点或必点特色菜 */
+  description: string;
+}
+
+/** 当日推荐落脚酒店 */
+export interface HotelInfo {
+  poi_id?: string;
+  name: string;
+  address: string;
+  location: Location;
+  /** 预估每晚房价（元） */
+  price_per_night: number;
+  rating?: number;
+  image_url?: string;
+  /** 住宿档次或类型描述（如 "舒适型酒店"、"古城民宿"） */
+  type: string;
+}
+
+/** 单日完整行程 */
+export interface DayPlan {
+  /** 第几天，从 1 开始（1 = Day 1） */
+  day_index: number;
+  /** 日期 "YYYY-MM-DD" */
+  date: string;
+  /** 当日主题概述 */
+  description: string;
+  /** 当日默认交通方式 */
+  transportation: TransportMode;
+  hotel?: HotelInfo;
+  /** 当日按游览时间先后排列的站点列表 */
+  stops: StopItem[];
+  /** 与 stops 相邻站点一一对应的真实马路折线段（长度为 max(0, stops.length - 1)） */
+  route_segments: RouteSegment[];
+}
+
+/** 单日天气预报 */
+export interface WeatherInfo {
+  /** 日期 "YYYY-MM-DD" */
+  date: string;
+  day_weather: string;
+  night_weather: string;
+  /** 白天温度（摄氏度纯数字） */
+  day_temp: number;
+  night_temp: number;
+  wind_direction: string;
+  wind_power: string;
+}
+
+/** 行程总预算明细（单位：元） */
+export interface Budget {
+  total_attractions: number;
+  total_hotels: number;
+  total_meals: number;
+  total_transportation: number;
+  total: number;
+}
+
+/** 顶层完整旅行计划对象 */
+export interface TripPlan {
+  plan_id: string;
+  city: string;
+  start_date: string;
+  end_date: string;
+  travel_days: number;
+  days: DayPlan[];
+  weather_info: WeatherInfo[];
+  overall_suggestions: string;
+  budget: Budget;
+  updated_at: string;
+}
+
+// ==================== 7 个接口入参与出参定义 ====================
+
+export interface HealthData {
+  ok: boolean;
+  llm_ready: boolean;
+  amap_ready: boolean;
+}
+
+export interface TripPlanRequest {
+  city: string;
+  start_date: string;
+  end_date: string;
+  travel_days: number;
+  transportation: TransportMode;
+  accommodation: string;
+  preferences: string[];
+  free_text_input?: string;
+}
+
+export interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface TripChatRequest {
+  message: string;
+  trip_plan: TripPlan;
+  history: ChatMessage[];
+  active_day_index?: number;
+  selected_stop_id?: string;
+}
+
+export interface TripChatData {
+  reply: string;
+  updated: boolean;
+  trip_plan: TripPlan;
+}
+
+export interface RouteCalcRequest {
+  city: string;
+  mode: TransportMode;
+  points: Location[];
+}
+
+export interface RouteCalcData {
+  total_distance: number;
+  total_duration: number;
+  segments: RouteSegment[];
+}
+
+export interface POISearchQuery {
+  keywords: string;
+  city: string;
+  location?: string;
+  limit?: number;
+}
+
+export interface POIItem {
+  poi_id: string;
+  name: string;
+  category: string;
+  address: string;
+  location: Location;
+  rating?: number;
+  cost?: number;
+  image_url?: string;
+  tel?: string;
+}
+
+export interface POIDetail extends POIItem {
+  photos: string[];
+  open_time?: string;
+  business_area?: string;
+}
+
+export interface WeatherQuery {
+  city: string;
+}
