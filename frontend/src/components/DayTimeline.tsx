@@ -36,6 +36,7 @@ import {
 import {
   buildAmapMarkerUri,
   buildAmapNavigationUri,
+  buildAmapNavigationToUri,
   estimateDistanceMeters,
   isValidGcj02,
 } from '@/utils/geo';
@@ -481,6 +482,18 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                       </div>
 
                       <div className="flex items-center gap-1 no-print">
+                        {coordValid && (
+                          <a
+                            href={buildAmapNavigationToUri(stop.location, stop.name, day.transportation)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition"
+                            title="一键导航到这一站（高德地图，默认从你当前位置出发）"
+                          >
+                            <Navigation className="w-3 h-3" />
+                            导航
+                          </a>
+                        )}
                         <button
                           type="button"
                           onClick={() =>

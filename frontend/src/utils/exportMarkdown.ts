@@ -98,7 +98,23 @@ export async function copyTripMarkdown(plan: TripPlan): Promise<boolean> {
     await navigator.clipboard.writeText(md);
     return true;
   } catch {
-    return false;
+    // 剪贴板 API 不可用（非安全上下文 / 权限受限）时，退回传统复制命令
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = md;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
   }
 }
 

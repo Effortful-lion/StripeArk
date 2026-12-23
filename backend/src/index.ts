@@ -1,12 +1,17 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { closeCacheDb } from './cache/sqliteCache.ts';
+import { closeUserDb } from './services/userStore.ts';
 import { getConfig, isAmapReady, isLlmReady } from './config.ts';
 import { dispatchApiRequest } from './routes/apiRoutes.ts';
-import { applyCorsHeaders, sendApiError } from './utils/httpServer.ts';
+import { applyCorsHeaders, sendApiError, setRequestId } from './utils/httpServer.ts';
 
 const cfg = getConfig();
 
 const server = http.createServer(async (req, res) => {
+  // 每个请求分配关联 ID（响应头 X-Request-Id，错误日志同 ID）
+  setRequestId(res, crypto.randomUUID());
+
   // 边界 #16：处理浏览器 CORS 预检请求
   if ((req.method || '').toUpperCase() === 'OPTIONS') {
     applyCorsHeaders(res);
@@ -35,10 +40,12 @@ function gracefulShutdown(sig: string) {
   console.log(`\n[trip-planner-backend] 收到 ${sig}，正在优雅关闭服务与 SQLite 缓存...`);
   server.close(() => {
     closeCacheDb();
+    closeUserDb();
     process.exit(0);
   });
   setTimeout(() => {
     closeCacheDb();
+    closeUserDb();
     process.exit(0);
   }, 3000).unref();
 }

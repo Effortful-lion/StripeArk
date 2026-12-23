@@ -18,12 +18,13 @@ export class ApiRequestError extends Error {
 }
 
 export interface HttpRequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   signal?: AbortSignal;
   timeoutMs?: number;
   retryOnRateLimit?: boolean;
+  headers?: Record<string, string>;
 }
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
@@ -94,7 +95,10 @@ export async function requestApi<T>(
   try {
     const response = await fetch(buildUrl(path, query), {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers: {
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.headers ?? {}),
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
@@ -111,11 +115,13 @@ export async function requestApi<T>(
       }
     }
 
-    const isRateLimited =
-      response.status === 429 || parsed.error_code === 'AMAP_RATE_LIMIT';
+    // 只有高德上游限流才自动退避重试；后端自身的配额/登录限流(429 RATE_LIMITED)直接提示用户
+    const isAmapRateLimited =
+      parsed.error_code === 'AMAP_RATE_LIMIT' ||
+      (response.status === 429 && !parsed.error_code);
 
     // 边界 #12：遇到高德 3 QPS 限流自动延迟 1200ms 静默重试 1 次
-    if (isRateLimited && retryOnRateLimit && attempt < 1) {
+    if (isAmapRateLimited && retryOnRateLimit && attempt < 1) {
       await sleep(1200, externalSignal);
       return requestApi<T>(path, options, attempt + 1);
     }
@@ -126,7 +132,13 @@ export async function requestApi<T>(
           ? parsed.detail
           : parsed.message || `请求失败 (HTTP ${response.status})`;
       throw new ApiRequestError(detailMsg, {
-        code: parsed.error_code ?? (isRateLimited ? 'AMAP_RATE_LIMIT' : 'INTERNAL_ERROR'),
+        code:
+          parsed.error_code ??
+          (isAmapRateLimited
+            ? 'AMAP_RATE_LIMIT'
+            : response.status === 429
+              ? 'RATE_LIMITED'
+              : 'INTERNAL_ERROR'),
         status: response.status,
       });
     }

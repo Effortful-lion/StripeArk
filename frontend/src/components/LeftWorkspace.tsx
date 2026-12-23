@@ -5,6 +5,7 @@ import { getDayColor } from '@/utils/format';
 import { BudgetCard } from './BudgetCard';
 import { ChatAssistantPanel } from './ChatAssistantPanel';
 import { DayTimeline } from './DayTimeline';
+import { TripValidator } from './TripValidator';
 import { WeatherStrip } from './WeatherStrip';
 
 export const LeftWorkspace: React.FC = () => {
@@ -78,6 +79,8 @@ export const LeftWorkspace: React.FC = () => {
 
         <WeatherStrip />
         <BudgetCard />
+        {/* 行程智能校验提醒（闭馆日 / 超距 / 同类馆 / 时间重叠） */}
+        <TripValidator plan={tripPlan} />
 
         {/* 左栏天数切换 Tab（与右侧地图联动） */}
         <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 no-print">

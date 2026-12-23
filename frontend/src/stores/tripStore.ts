@@ -15,10 +15,9 @@ import {
   checkHealth,
   createTripPlan,
   getCityWeather,
-  isMockEnabled,
-  setMockEnabled,
 } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
+import { getAuthToken, listCloudTrips, saveCloudTrip } from '@/services/auth';
 import { recalculateBudget } from '@/utils/budget';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
 import { recomputeFrontendStopTimes } from '@/utils/stamina';
@@ -37,6 +36,8 @@ export interface SavedPlanEntry {
   savedAt: string;
   /** 完整行程快照（含真实道路折线、换乘步骤、天气与预算） */
   plan: TripPlan;
+  /** 是否收藏，收藏的方案在列表置顶 */
+  favorite?: boolean;
 }
 
 // 每个 day_index 独立的算路竞态控制器与递增序号（边界 #8）
@@ -207,6 +208,7 @@ function upsertPlanIntoList(
     title: overrideTitle?.trim() || existing?.title || makeDefaultPlanTitle(plan),
     savedAt: nowIso,
     plan: clonePlan(plan),
+    favorite: existing?.favorite,
   };
   const nextList = [
     entry,
@@ -233,7 +235,6 @@ export interface TripStoreState {
   hoveredStopId: string | null;
   inspectingPoi: InspectingPoiTarget | null;
 
-  useMockMode: boolean;
   healthStatus: HealthData | null;
   healthChecking: boolean;
   healthError: string | null;
@@ -249,11 +250,14 @@ export interface TripStoreState {
 
   undoStack: TripPlan[];
   isFormModalOpen: boolean;
+  /** 一键复用历史行程时的表单预填参数；打开表单后消费一次即清空 */
+  formPrefill: TripPlanRequest | null;
   addingPoiForDayIndex: number | null;
 
   // Actions
   setToastNotice: (msg: string | null) => void;
   setFormModalOpen: (open: boolean) => void;
+  reusePlanAsForm: (planId: string) => void;
   setSavedDrawerOpen: (open: boolean) => void;
   setAddingPoiForDayIndex: (dayIndex: number | null) => void;
   setActiveDayIndex: (dayIndex: 'all' | number) => void;
@@ -262,12 +266,14 @@ export interface TripStoreState {
   setInspectingPoi: (target: InspectingPoiTarget | null) => void;
 
   switchToSavedPlan: (planId: string) => void;
+  importSharedPlan: (plan: TripPlan) => void;
   duplicateSavedPlan: (planId?: string) => void;
   renameSavedPlan: (planId: string, newTitle: string) => void;
+  toggleFavoriteSavedPlan: (planId: string) => void;
   deleteSavedPlan: (planId: string) => void;
 
   refreshHealth: () => Promise<void>;
-  toggleMockMode: (enabled: boolean) => Promise<void>;
+  syncCloudTrips: () => Promise<void>;
 
   generatePlan: (req: TripPlanRequest) => Promise<boolean>;
   cancelPlanGeneration: () => void;
@@ -310,7 +316,6 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   hoveredStopId: null,
   inspectingPoi: null,
 
-  useMockMode: isMockEnabled(),
   healthStatus: null,
   healthChecking: false,
   healthError: null,
@@ -326,11 +331,40 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
   undoStack: [],
   isFormModalOpen: !initialPlan,
+  formPrefill: null,
   addingPoiForDayIndex: null,
 
   setToastNotice: (msg) => set({ toastNotice: msg }),
   setFormModalOpen: (open) => set({ isFormModalOpen: open, planError: null }),
+
+  reusePlanAsForm: (planId) => {
+    const entry = get().savedPlans.find((e) => e.id === planId);
+    if (!entry) return;
+    const p = entry.plan;
+    const prefill: TripPlanRequest = {
+      city: p.city,
+      start_date: p.start_date,
+      end_date: p.end_date,
+      travel_days: p.travel_days,
+      transportation: p.days[0]?.transportation ?? 'driving',
+      accommodation: p.days[0]?.hotel?.type ?? '舒适型酒店',
+      preferences: [],
+      free_text_input: p.overall_suggestions?.slice(0, 200) || undefined,
+    };
+    set({ formPrefill: prefill, isFormModalOpen: true, planError: null });
+  },
   setSavedDrawerOpen: (open) => set({ isSavedDrawerOpen: open }),
+
+  importSharedPlan: (plan) => {
+    const nextList = upsertPlanIntoList(plan, get().savedPlans);
+    set({
+      savedPlans: nextList,
+      toastNotice: `已保存「${plan.city} · ${plan.travel_days}日路线」到我的行程`,
+    });
+    if (getAuthToken()) {
+      void saveCloudTrip({ plan }).catch(() => {});
+    }
+  },
   setAddingPoiForDayIndex: (dayIndex) => set({ addingPoiForDayIndex: dayIndex }),
   setActiveDayIndex: (dayIndex) => set({ activeDayIndex: dayIndex }),
   setSelectedStopId: (stopId) => set({ selectedStopId: stopId }),
@@ -400,6 +434,20 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     set({ savedPlans: nextList, toastNotice: `方案已重命名为「${trimmed}」` });
   },
 
+  toggleFavoriteSavedPlan: (planId) => {
+    const target = get().savedPlans.find((e) => e.id === planId);
+    if (!target) return;
+    const nextFav = !target.favorite;
+    const nextList = get().savedPlans.map((e) =>
+      e.id === planId ? { ...e, favorite: nextFav } : e
+    );
+    persistSavedPlansList(nextList);
+    set({
+      savedPlans: nextList,
+      toastNotice: nextFav ? `已收藏「${target.title}」` : `已取消收藏「${target.title}」`,
+    });
+  },
+
   deleteSavedPlan: (planId) => {
     const state = get();
     const target = state.savedPlans.find((e) => e.id === planId);
@@ -441,10 +489,23 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
   },
 
-  toggleMockMode: async (enabled) => {
-    setMockEnabled(enabled);
-    set({ useMockMode: enabled });
-    await get().refreshHealth();
+  syncCloudTrips: async () => {
+    if (!getAuthToken()) return;
+    try {
+      const cloud = await listCloudTrips();
+      const cloudPlans = cloud.map((r) => r.plan);
+      const merged = cloudPlans.reduce(
+        (acc, plan) => upsertPlanIntoList(plan, acc),
+        get().savedPlans
+      );
+      set({ savedPlans: merged });
+      // 若本地当前无行程，自动载入云端最新一份
+      if (!get().tripPlan && cloudPlans.length > 0) {
+        set({ tripPlan: cloudPlans[0] });
+      }
+    } catch {
+      // 云端同步失败时保留本地数据，不打断使用
+    }
   },
 
   generatePlan: async (req) => {
@@ -491,6 +552,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         isFormModalOpen: false,
         toastNotice: `已生成并自动保存「${normalized.city} · ${normalized.travel_days}日路线」`,
       });
+      if (getAuthToken()) {
+        void saveCloudTrip({ plan: normalized }).catch(() => {});
+      }
       return true;
     } catch (err) {
       if (err instanceof ApiRequestError && err.isCancelled) {

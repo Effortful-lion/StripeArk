@@ -19,6 +19,8 @@ export const MapCanvas: React.FC = React.memo(function MapCanvasInner() {
 
   const [mapLoadError, setMapLoadError] = useState<AmapLoadError | null>(null);
   const [isMapReady, setIsMapReady] = useState(false);
+  const [is3D, setIs3D] = useState(true);
+  const [previewing, setPreviewing] = useState(false);
 
   const tripPlan = useTripStore((s) => s.tripPlan);
   const activeDayIndex = useTripStore((s) => s.activeDayIndex);
@@ -98,6 +100,35 @@ export const MapCanvas: React.FC = React.memo(function MapCanvasInner() {
     controllerRef.current?.fitCurrentScene();
   };
 
+  const handleToggle3D = () => {
+    const next = !is3D;
+    setIs3D(next);
+    controllerRef.current?.set3DView(next);
+  };
+
+  const handlePreview = () => {
+    const ctrl = controllerRef.current;
+    if (!ctrl || !tripPlan) return;
+    if (previewing) {
+      ctrl.stopRoutePreview();
+      setPreviewing(false);
+      return;
+    }
+    const day =
+      activeDayIndex === 'all'
+        ? tripPlan.days[0]
+        : tripPlan.days.find((d) => d.day_index === activeDayIndex);
+    if (!day) return;
+    setPreviewing(true);
+    ctrl.startRoutePreview(day, () => setPreviewing(false));
+  };
+
+  // 切换天数 / 切换行程时停止路线预览
+  useEffect(() => {
+    controllerRef.current?.stopRoutePreview();
+    setPreviewing(false);
+  }, [activeDayIndex, tripPlan?.plan_id]);
+
   const visibleDays =
     !tripPlan
       ? []
@@ -150,15 +181,38 @@ export const MapCanvas: React.FC = React.memo(function MapCanvasInner() {
           </div>
 
           {isMapReady && !mapLoadError && (
-            <button
-              type="button"
-              onClick={handleResetView}
-              className="pointer-events-auto inline-flex items-center gap-1.5 bg-white/95 backdrop-blur hover:bg-white text-slate-700 border border-slate-200 shadow-md rounded-full px-3 py-1.5 text-xs font-medium transition"
-              title="缩放适应当前路线视野"
-            >
-              <LocateFixed className="w-3.5 h-3.5 text-blue-600" />
-              适应视野
-            </button>
+            <div className="flex items-center gap-1.5 pointer-events-auto flex-wrap justify-end">
+              <button
+                type="button"
+                onClick={handleToggle3D}
+                className="inline-flex items-center gap-1.5 bg-white/95 backdrop-blur hover:bg-white text-slate-700 border border-slate-200 shadow-md rounded-full px-3 py-1.5 text-xs font-medium transition"
+                title="切换 3D 倾斜视角 / 2D 俯视视角"
+              >
+                {is3D ? '3D 倾斜' : '2D 俯视'}
+              </button>
+              <button
+                type="button"
+                onClick={handlePreview}
+                disabled={!tripPlan || tripPlan.days.length === 0}
+                className={`inline-flex items-center gap-1.5 backdrop-blur border shadow-md rounded-full px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                  previewing
+                    ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                    : 'bg-white/95 hover:bg-white text-slate-700 border-slate-200'
+                }`}
+                title="沿当天站点顺序飞行预览路线"
+              >
+                {previewing ? '■ 停止预览' : '▶ 路线预览'}
+              </button>
+              <button
+                type="button"
+                onClick={handleResetView}
+                className="inline-flex items-center gap-1.5 bg-white/95 backdrop-blur hover:bg-white text-slate-700 border border-slate-200 shadow-md rounded-full px-3 py-1.5 text-xs font-medium transition"
+                title="缩放适应当前路线视野"
+              >
+                <LocateFixed className="w-3.5 h-3.5 text-blue-600" />
+                适应视野
+              </button>
+            </div>
           )}
         </div>
       )}

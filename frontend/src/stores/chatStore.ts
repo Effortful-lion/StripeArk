@@ -3,6 +3,14 @@ import type { ChatMessage } from '@/types/protocol';
 import { chatTripPlan } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
 import { useTripStore } from './tripStore';
+import { useAuthStore } from './authStore';
+import {
+  appendAutoPrefsLog,
+  extractPrefsFromChat,
+  loadPrefsMemory,
+  mergeCustomPrefs,
+  savePrefsSnapshot,
+} from '@/utils/prefsMemory';
 
 export interface UiChatMessage extends ChatMessage {
   id: string;
@@ -21,6 +29,68 @@ export interface ChatStoreState {
 }
 
 let chatAbortController: AbortController | null = null;
+
+const TRANSPORT_LABEL: Record<string, string> = {
+  driving: '打车/自驾',
+  subway: '地铁优先',
+  bus: '纯公交',
+  walking: '步行漫游',
+  transit: '公共交通综合',
+};
+
+/**
+ * 从用户一句对话中自动收集偏好并沉淀：
+ * 登录 → 合并进云端档案（profile）；未登录 → 合并进本地偏好记忆；同时写自动沉淀日志 + toast 提示
+ */
+export function absorbPrefsFromMessage(text: string): string | null {
+  const ex = extractPrefsFromChat(text);
+  const summaryParts: string[] = [...ex.tags];
+  if (ex.accommodation) summaryParts.push(ex.accommodation);
+  if (ex.transportation) summaryParts.push(TRANSPORT_LABEL[ex.transportation] ?? ex.transportation);
+  if (ex.remark) summaryParts.push(ex.remark);
+  for (const c of ex.custom ?? []) summaryParts.push(`${c.label}：${c.value}`);
+  if (summaryParts.length === 0) return null;
+
+  try {
+    const auth = useAuthStore.getState();
+    if (auth.user && auth.profile) {
+      const cur = auth.profile;
+      const mergedTags = Array.from(new Set([...(cur.preferences ?? []), ...ex.tags]));
+      const noteParts = [cur.companion_note, ex.remark]
+        .filter((x): x is string => Boolean(x && x.trim()))
+        .join('；')
+        .split('；')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const note = Array.from(new Set(noteParts)).join('；');
+      void auth
+        .updateProfile({
+          preferences: mergedTags,
+          accommodation: ex.accommodation || cur.accommodation,
+          transportation: ex.transportation || cur.transportation,
+          favorite_cities: cur.favorite_cities ?? [],
+          companion_note: note,
+          custom_prefs: mergeCustomPrefs(cur.custom_prefs, ex.custom),
+        })
+        .catch(() => {});
+    } else {
+      const mem = loadPrefsMemory();
+      savePrefsSnapshot({
+        preferences: Array.from(new Set([...(mem?.preferences ?? []), ...ex.tags])),
+        accommodation: ex.accommodation || mem?.accommodation || '舒适型酒店',
+        transportation: ex.transportation || mem?.transportation || 'driving',
+        city: mem?.city,
+        customPrefs: mergeCustomPrefs(mem?.customPrefs, ex.custom),
+      });
+    }
+    const summary = summaryParts.join('、');
+    appendAutoPrefsLog({ ts: new Date().toISOString(), text, summary });
+    useTripStore.getState().setToastNotice(`已从对话记住：${summary}（可在「我的偏好」查看）`);
+    return summary;
+  } catch {
+    return null;
+  }
+}
 
 export const useChatStore = create<ChatStoreState>((set, get) => ({
   messages: [
@@ -65,6 +135,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       isSending: true,
       chatError: null,
     }));
+
+    // 从用户这句对话里自动收集偏好线索（不阻塞、不影响对话主流程）
+    absorbPrefsFromMessage(trimmed);
 
     try {
       const activeDay =
