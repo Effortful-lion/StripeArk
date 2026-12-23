@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getConfig } from '../config.ts';
-import { BackendError } from '../utils/httpServer.ts';
+import { appendBackendLog, BackendError } from '../utils/httpServer.ts';
+import { MailerError, sendVerificationCodeEmail } from './mailer.ts';
 import type {
   AuthData,
+  AuthSendCodeData,
   AuthUser,
   ShareCreateData,
   TransportMode,
@@ -60,6 +62,20 @@ function ensureDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_shared_trips_hash ON shared_trips(content_hash);
+    CREATE TABLE IF NOT EXISTS email_verification_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      used_at INTEGER,
+      invalidated_at INTEGER,
+      created_at INTEGER NOT NULL,
+      last_sent_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_codes_email_created ON email_verification_codes(email, created_at DESC);
   `);
   // 旧库迁移：已有 user_profiles 表补 custom_prefs 列
   try {
@@ -83,6 +99,22 @@ export function closeUserDb(): void {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+let clockOverrideForTest: (() => number) | null = null;
+
+/** 仅供单测注入时钟（毫秒时间戳）；传 null 恢复系统时间。 */
+export function setUserStoreClockForTest(clock: (() => number) | null): void {
+  clockOverrideForTest = clock;
+}
+
+function nowMs(): number {
+  return clockOverrideForTest ? clockOverrideForTest() : Date.now();
+}
+
+/** 暴露数据库句柄用于单测检查落库内容（不用于业务层绕过校验）。 */
+export function getUserDatabase(): DatabaseSync {
+  return ensureDb();
 }
 
 function hashPassword(password: string): string {
@@ -158,29 +190,237 @@ export function extractBearerToken(req: { headers: Record<string, string | strin
   return auth.slice(7).trim();
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const QQ_EMAIL_RE = /^[a-z0-9._%+-]+@qq\.com$/i;
+const EMAIL_CODE_RE = /^\d{6}$/;
 
-export function registerUser(email: string, password: string): AuthData {
+export function normalizeEmail(raw: string): string {
+  return (raw || '').trim().toLowerCase();
+}
+
+export function isQqEmail(raw: string): boolean {
+  return QQ_EMAIL_RE.test(normalizeEmail(raw));
+}
+
+function generateEmailVerificationCode(): string {
+  return crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+}
+
+function hashCode(email: string, code: string, salt: string): string {
+  const { jwtSecret } = getConfig();
+  if (!jwtSecret) {
+    throw new BackendError('MISSING_CONFIG', '后端未配置 JWT_SECRET', 503);
+  }
+  return crypto
+    .createHmac('sha256', jwtSecret)
+    .update(`${email}\n${salt}\n${code}`)
+    .digest('hex');
+}
+
+interface EmailVerificationCodeRow {
+  id: number;
+  email: string;
+  code_hash: string;
+  salt: string;
+  expires_at: number;
+  attempts: number;
+  max_attempts: number;
+  used_at: number | null;
+  invalidated_at: number | null;
+  created_at: number;
+  last_sent_at: number;
+}
+
+function latestVerificationCode(
+  database: DatabaseSync,
+  email: string
+): EmailVerificationCodeRow | undefined {
+  return database
+    .prepare('SELECT * FROM email_verification_codes WHERE email = ? ORDER BY id DESC LIMIT 1')
+    .get(email) as EmailVerificationCodeRow | undefined;
+}
+
+/**
+ * 发送 QQ 邮箱注册验证码：校验邮箱/已注册/冷却/小时每日上限后生成随机 6 位码，
+ * 仅保存带盐哈希并调用真实 SMTP；失败清理本次验证码且不占用冷却。
+ */
+export async function sendEmailVerificationCode(rawEmail: string): Promise<AuthSendCodeData> {
+  const email = normalizeEmail(rawEmail);
+  if (!isQqEmail(email)) {
+    throw new BackendError('INVALID_PARAMS', '仅支持 QQ 邮箱注册（如 123456@qq.com）', 400);
+  }
+  const database = ensureDb();
+  const exists = database.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  if (exists) {
+    throw new BackendError('INVALID_PARAMS', '该邮箱已注册，请直接登录', 409);
+  }
+
+  const cfg = getConfig();
+  const now = nowMs();
+  const cooldownMs = cfg.emailCodeResendCooldownSeconds * 1000;
+  const lastRow = database
+    .prepare('SELECT MAX(last_sent_at) as last_sent_at FROM email_verification_codes WHERE email = ?')
+    .get(email) as { last_sent_at: number | null } | undefined;
+  if (lastRow?.last_sent_at && now - lastRow.last_sent_at < cooldownMs) {
+    const remaining = Math.max(1, Math.ceil((lastRow.last_sent_at + cooldownMs - now) / 1000));
+    throw new BackendError(
+      'RATE_LIMITED',
+      `验证码发送过于频繁，请在 ${remaining} 秒后重试`,
+      429,
+      { retryAfterSec: remaining }
+    );
+  }
+
+  const hourCount = database
+    .prepare('SELECT COUNT(*) as cnt FROM email_verification_codes WHERE email = ? AND created_at > ?')
+    .get(email, now - 3600_000) as { cnt: number };
+  if (hourCount.cnt >= cfg.emailCodeHourlyLimit) {
+    throw new BackendError(
+      'RATE_LIMITED',
+      `该邮箱 1 小时内验证码发送次数已达上限（${cfg.emailCodeHourlyLimit} 次），请稍后再试`,
+      429,
+      { retryAfterSec: 60 }
+    );
+  }
+  const dayCount = database
+    .prepare('SELECT COUNT(*) as cnt FROM email_verification_codes WHERE email = ? AND created_at > ?')
+    .get(email, now - 86_400_000) as { cnt: number };
+  if (dayCount.cnt >= cfg.emailCodeDailyLimit) {
+    throw new BackendError(
+      'RATE_LIMITED',
+      `该邮箱 24 小时内验证码发送次数已达上限（${cfg.emailCodeDailyLimit} 次），请稍后再试`,
+      429,
+      { retryAfterSec: 60 }
+    );
+  }
+
+  const code = generateEmailVerificationCode();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const codeHash = hashCode(email, code, salt);
+  const info = database
+    .prepare(
+      `INSERT INTO email_verification_codes
+       (email, code_hash, salt, expires_at, attempts, max_attempts, used_at, invalidated_at, created_at, last_sent_at)
+       VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)`
+    )
+    .run(
+      email,
+      codeHash,
+      salt,
+      now + cfg.emailCodeTtlMinutes * 60_000,
+      cfg.emailCodeMaxAttempts,
+      now,
+      now
+    );
+  const rowId = Number(info.lastInsertRowid);
+
+  try {
+    await sendVerificationCodeEmail(email, code, cfg.emailCodeTtlMinutes);
+  } catch (err) {
+    // 发送失败立即清理本次验证码：不占用 60s 冷却，也不影响已有旧码
+    database.prepare('DELETE FROM email_verification_codes WHERE id = ?').run(rowId);
+    if (err instanceof MailerError) {
+      appendBackendLog('WARN', 'email_verification_send_failed', { error_code: err.code });
+    }
+    throw err;
+  }
+
+  // 新码发送成功后使同邮箱旧码失效（旧码再用会提示失效/错误），保持一次只有最新码有效
+  database
+    .prepare(
+      'UPDATE email_verification_codes SET invalidated_at = ? WHERE email = ? AND id <> ? AND used_at IS NULL AND invalidated_at IS NULL'
+    )
+    .run(now, email, rowId);
+
+  return {
+    expires_in: cfg.emailCodeTtlMinutes * 60,
+    resend_after: cfg.emailCodeResendCooldownSeconds,
+  };
+}
+
+export function registerUser(email: string, password: string, code: string): AuthData {
   const normEmail = email.trim().toLowerCase();
-  if (!EMAIL_RE.test(normEmail)) {
-    throw new BackendError('INVALID_PARAMS', '邮箱格式不正确', 400);
+  if (!QQ_EMAIL_RE.test(normEmail)) {
+    throw new BackendError('INVALID_PARAMS', '仅支持 QQ 邮箱注册（如 123456@qq.com）', 400);
   }
   if (password.length < 6 || password.length > 128) {
     throw new BackendError('INVALID_PARAMS', '密码长度须为 6–128 位', 400);
   }
+  if (typeof code !== 'string' || !EMAIL_CODE_RE.test(code.trim())) {
+    throw new BackendError('INVALID_PARAMS', '请输入 6 位数字验证码', 400);
+  }
+  const submittedCode = code.trim();
   const database = ensureDb();
   const exists = database.prepare('SELECT id FROM users WHERE email = ?').get(normEmail);
   if (exists) {
-    throw new BackendError('INVALID_PARAMS', '该邮箱已注册', 409);
+    const latest = latestVerificationCode(database, normEmail);
+    const message =
+      latest && latest.used_at !== null
+        ? '验证码已使用，该邮箱已注册，请直接登录'
+        : '该邮箱已注册，请直接登录';
+    throw new BackendError('INVALID_PARAMS', message, 409);
   }
+
+  const now = nowMs();
+  const row = latestVerificationCode(database, normEmail);
+  if (!row) {
+    throw new BackendError('INVALID_PARAMS', '请先获取验证码后重试', 400);
+  }
+  if (row.used_at !== null) {
+    throw new BackendError('INVALID_PARAMS', '验证码已使用，请重新获取', 400);
+  }
+  if (row.invalidated_at !== null) {
+    throw new BackendError('INVALID_PARAMS', '验证码已失效，请重新获取', 400);
+  }
+  if (row.attempts >= row.max_attempts) {
+    throw new BackendError('INVALID_PARAMS', '验证码尝试次数过多，请重新获取', 400);
+  }
+  if (now > row.expires_at) {
+    throw new BackendError('INVALID_PARAMS', '验证码已过期，请重新获取', 400);
+  }
+
+  const expected = Buffer.from(hashCode(normEmail, submittedCode, row.salt), 'hex');
+  const stored = Buffer.from(row.code_hash, 'hex');
+  const matched = expected.length === stored.length && crypto.timingSafeEqual(expected, stored);
+  if (!matched) {
+    const attempts = row.attempts + 1;
+    database
+      .prepare('UPDATE email_verification_codes SET attempts = ? WHERE id = ?')
+      .run(attempts, row.id);
+    const remaining = Math.max(0, row.max_attempts - attempts);
+    const message =
+      remaining > 0
+        ? `验证码错误，请检查后重试（还可尝试 ${remaining} 次）`
+        : '验证码错误，请检查后重试';
+    throw new BackendError('INVALID_PARAMS', message, 400);
+  }
+
   const id = crypto.randomUUID();
   const createdAt = nowIso();
-  database
-    .prepare('INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)')
-    .run(id, normEmail, hashPassword(password), createdAt);
-  database
-    .prepare('INSERT INTO user_profiles (user_id, updated_at) VALUES (?, ?)')
-    .run(id, createdAt);
+  try {
+    database.exec('BEGIN IMMEDIATE');
+    const consumed = database
+      .prepare(
+        'UPDATE email_verification_codes SET used_at = ? WHERE id = ? AND used_at IS NULL AND invalidated_at IS NULL'
+      )
+      .run(now, row.id);
+    if (consumed.changes !== 1) {
+      throw new BackendError('INVALID_PARAMS', '验证码已使用，请重新获取', 400);
+    }
+    database
+      .prepare('INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, normEmail, hashPassword(password), createdAt);
+    database
+      .prepare('INSERT INTO user_profiles (user_id, updated_at) VALUES (?, ?)')
+      .run(id, createdAt);
+    database.exec('COMMIT');
+  } catch (err) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // 已无事务
+    }
+    throw err;
+  }
   const user: AuthUser = { id, email: normEmail, created_at: createdAt };
   return { token: signJwt(id), user };
 }

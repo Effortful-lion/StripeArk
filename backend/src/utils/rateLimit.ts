@@ -199,6 +199,11 @@ export const authLimiter = new FixedWindowLimiter({
   limit: cfg.authRateLimitPerMin,
   windowMs: 60_000,
 });
+/** 发送邮箱验证码专用 IP 限流（独立于邮箱计数与登录限流） */
+export const emailCodeIpLimiter = new FixedWindowLimiter({
+  limit: cfg.emailCodeIpRateLimitPerMin,
+  windowMs: 60_000,
+});
 export const mapLimiter = new FixedWindowLimiter({
   limit: cfg.mapRateLimitPerMin,
   windowMs: 60_000,

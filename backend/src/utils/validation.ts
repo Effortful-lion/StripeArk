@@ -184,9 +184,26 @@ export const routeCalcRequestSchema = z.object({
   points: z.array(locationSchema).min(1, '至少需要 1 个坐标点').max(30, '单次最多 30 个坐标点'),
 });
 
+const QQ_EMAIL_MESSAGE = '仅支持 QQ 邮箱注册（如 123456@qq.com）';
+
+export const qqEmailSchema = z
+  .string({ required_error: QQ_EMAIL_MESSAGE, invalid_type_error: QQ_EMAIL_MESSAGE })
+  .trim()
+  .toLowerCase()
+  .max(254, QQ_EMAIL_MESSAGE)
+  .regex(/^[a-z0-9._%+-]+@qq\.com$/i, QQ_EMAIL_MESSAGE);
+
+export const authSendCodeRequestSchema = z.object({
+  email: qqEmailSchema,
+});
+
 export const authRegisterRequestSchema = z.object({
-  email: z.string().trim().email('邮箱格式不正确').max(254),
+  email: qqEmailSchema,
   password: z.string().min(6, '密码长度须为 6–128 位').max(128, '密码长度须为 6–128 位'),
+  code: z
+    .string({ required_error: '请输入 6 位数字验证码', invalid_type_error: '请输入 6 位数字验证码' })
+    .trim()
+    .regex(/^\d{6}$/, '请输入 6 位数字验证码'),
 });
 
 export const authLoginRequestSchema = z.object({

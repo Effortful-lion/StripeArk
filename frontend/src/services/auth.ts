@@ -26,18 +26,23 @@ export function setAuthToken(token: string): void {
   }
 }
 
-async function authRequest<T>(path: string, options: Parameters<typeof requestApi>[1] = {}): Promise<T> {
-  const token = getAuthToken();
-  return requestApi<T>(path, {
-    ...options,
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-  } as Parameters<typeof requestApi>[1]);
+export async function sendCode(
+  email: string
+): Promise<{ expires_in: number; resend_after: number }> {
+  return requestApi<{ expires_in: number; resend_after: number }>(
+    '/api/auth/send-code',
+    { method: 'POST', body: { email } }
+  );
 }
 
-export async function register(email: string, password: string): Promise<AuthData> {
+export async function register(
+  email: string,
+  password: string,
+  code: string
+): Promise<AuthData> {
   const data = await requestApi<AuthData>('/api/auth/register', {
     method: 'POST',
-    body: { email, password },
+    body: { email, password, code },
   });
   setAuthToken(data.token);
   return data;
@@ -78,11 +83,22 @@ export async function listCloudTrips(): Promise<TripRecord[]> {
 }
 
 export async function saveCloudTrip(payload: TripSaveRequest): Promise<TripRecord> {
-  return authRequest<TripRecord>('/api/trips', { method: 'POST', body: payload });
+  return authRequest<TripRecord>('/api/trips', {
+    method: 'POST',
+    body: payload,
+  });
 }
 
 export async function deleteCloudTrip(tripId: string): Promise<{ deleted: string }> {
   return authRequest<{ deleted: string }>(`/api/trips/${encodeURIComponent(tripId)}`, {
     method: 'DELETE',
   });
+}
+
+async function authRequest<T>(path: string, options: Parameters<typeof requestApi>[1] = {}): Promise<T> {
+  const token = getAuthToken();
+  return requestApi<T>(path, {
+    ...options,
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  } as Parameters<typeof requestApi>[1]);
 }
