@@ -1620,9 +1620,10 @@ export async function planTripWithAgent(
     sanitizedCatalogLines,
   });
 
+  // 上限需覆盖「TIP 行 + 每日头部 + 每站 S 行」完整协议，此前 2 天仅 750 tokens 会把输出拦腰截断
   const maxOutputTokens = useSingleLineDayFormat
-    ? Math.min(1350, travelDays * 72 + 260)
-    : Math.min(1400, Math.max(750, travelDays * 200 + 280));
+    ? Math.min(2600, Math.max(1200, travelDays * 110 + 700))
+    : Math.min(3000, Math.max(1400, travelDays * 220 + 800));
 
   const completion = await callChatCompletionWithFallback({
     messages: [

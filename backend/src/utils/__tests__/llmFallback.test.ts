@@ -277,6 +277,62 @@ describe('LLM auto 云端兜底', () => {
     expect(llmContext.fallbackReason).toBe('missing_tool_calls');
   });
 
+  it('输出被 max_tokens 截断（finish_reason=length）时切换云端并记录 output_truncated', async () => {
+    const local = await startStub((_req, res) =>
+      sendJson(res, {
+        choices: [
+          {
+            message: { content: 'D1|古城墙\nS|ref_1|attraction||120|30|登城墙' },
+            finish_reason: 'length',
+          },
+        ],
+      })
+    );
+    const cloud = await startStub((_req, res) =>
+      sendJson(res, {
+        choices: [
+          {
+            message: {
+              content: 'D1|古城经典路线\nS|ref_1|attraction||120|30|登城墙看中轴线',
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      })
+    );
+    configure(local, cloud);
+
+    const out = await callChatCompletionWithFallback({
+      messages: [{ role: 'user', content: '规划一天' }],
+      validateCompletion: validateInitialPlanCompletion,
+      context: createLlmRequestContext(),
+    });
+
+    expect(out.content).toContain('S|ref_1');
+    expect(out.fallback_reason).toBe('output_truncated');
+  });
+
+  it('两端都被截断时返回提示截断的 LLM_FALLBACK_FAILED，而不是笼统的内容非法', async () => {
+    const truncated = {
+      choices: [{ message: { content: 'D1|古城墙' }, finish_reason: 'length' }],
+    };
+    const local = await startStub((_req, res) => sendJson(res, truncated));
+    const cloud = await startStub((_req, res) => sendJson(res, truncated));
+    configure(local, cloud);
+
+    const promise = callChatCompletionWithFallback({
+      messages: [{ role: 'user', content: '规划一天' }],
+      validateCompletion: validateInitialPlanCompletion,
+      context: createLlmRequestContext(),
+    });
+
+    await expect(promise).rejects.toMatchObject({
+      code: 'LLM_FALLBACK_FAILED',
+      httpStatus: 502,
+    });
+    await expect(promise).rejects.toThrow(/截断/);
+  });
+
   it('首次规划紧凑文本无法解析时切换云端', async () => {
     const local = await startStub((_req, res) => sendJson(res, contentBody('无法形成行程')));
     const cloud = await startStub((_req, res) =>

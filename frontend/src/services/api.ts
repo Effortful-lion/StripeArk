@@ -3,6 +3,9 @@ import {
   SHARE_API_ENDPOINTS,
   STREAM_API_ENDPOINTS,
   TRAIN_API_ENDPOINTS,
+  FLIGHT_API_ENDPOINTS,
+  type FlightSearchData,
+  type FlightSearchQuery,
   type HealthData,
   type ModelSourceMeta,
   type POIDetail,
@@ -201,6 +204,24 @@ export async function searchTrains(
       destination: query.destination,
       date: query.date,
       dest_anchor: query.dest_anchor,
+    },
+    signal,
+    timeoutMs: 35_000,
+    retryOnRateLimit: true,
+  });
+}
+
+/** [F1] GET /api/map/flights —— 城市→机场解析与携程/去哪儿/Google Flights 精确查询链接（不含票价与航班号） */
+export async function searchFlights(
+  query: FlightSearchQuery,
+  signal?: AbortSignal
+): Promise<FlightSearchData> {
+  return requestApi<FlightSearchData>(FLIGHT_API_ENDPOINTS.SEARCH, {
+    method: 'GET',
+    query: {
+      origin: query.origin,
+      destination: query.destination,
+      date: query.date,
     },
     signal,
     timeoutMs: 35_000,

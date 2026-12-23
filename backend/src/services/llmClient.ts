@@ -42,6 +42,8 @@ export type LlmChatMessage =
 export interface LlmCompletionResult extends ModelSourceMeta {
   content: string;
   toolCalls: LlmToolCall[];
+  /** 上游 finish_reason；length 表示输出被 max_tokens 截断 */
+  finishReason?: string;
 }
 
 export interface LlmStreamProgressInfo {
@@ -53,6 +55,7 @@ export type LlmFallbackReason =
   | 'local_upstream_error'
   | 'local_timeout'
   | 'invalid_response_json'
+  | 'output_truncated'
   | 'missing_tool_calls'
   | 'invalid_tool_arguments'
   | 'invalid_tool_schema'
@@ -324,6 +327,7 @@ export function extractStreamVisibleProse(rawAccumulated: string): string {
 interface ParsedUpstreamPayload {
   rawContent: string;
   rawToolCalls: unknown;
+  finishReason?: string;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -347,6 +351,7 @@ async function consumeSseResponseStream(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let rawContent = '';
+  let finishReason: string | undefined;
   let reasoningChars = 0;
   let emittedVisibleLen = 0;
   let lastProgressAt = 0;
@@ -365,6 +370,7 @@ async function consumeSseResponseStream(
 
     let chunk: {
       choices?: Array<{
+        finish_reason?: string | null;
         delta?: {
           content?: string | null;
           reasoning?: string | null;
@@ -396,6 +402,10 @@ async function consumeSseResponseStream(
 
     const choice = chunk.choices?.[0];
     if (!choice) return;
+
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
 
     const deltaReasoning =
       choice.delta?.reasoning ??
@@ -512,6 +522,7 @@ async function consumeSseResponseStream(
   return {
     rawContent,
     rawToolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : undefined,
+    finishReason,
     usage,
   };
 }
@@ -610,6 +621,7 @@ async function callChatCompletionForProvider(
           const rawText = await res.text();
           let data: {
             choices?: Array<{
+              finish_reason?: string | null;
               message?: {
                 content?: string | null;
                 tool_calls?: unknown;
@@ -643,6 +655,10 @@ async function callChatCompletionForProvider(
           parsedPayload = {
             rawContent: msg.content ?? '',
             rawToolCalls: msg.tool_calls,
+            finishReason:
+              typeof data.choices?.[0]?.finish_reason === 'string'
+                ? data.choices[0].finish_reason
+                : undefined,
             usage: data.usage,
           };
         }
@@ -785,13 +801,14 @@ async function callChatCompletionForProvider(
       attempt,
       stream: wantStream,
       durationMs,
+      finishReason: parsedPayload?.finishReason,
       promptTokens: parsedPayload?.usage?.prompt_tokens,
       completionTokens: parsedPayload?.usage?.completion_tokens,
       totalTokens: parsedPayload?.usage?.total_tokens,
       toolCallCount: normalized.toolCalls.length,
     });
 
-    return normalized;
+    return { ...normalized, finishReason: parsedPayload?.finishReason };
   }
 
   throw new BackendError('LLM_UPSTREAM_ERROR', '大模型调用失败，请稍后重试', 502);
@@ -846,9 +863,13 @@ function classifyLocalFailure(err: unknown): LlmFallbackReason {
 
 function validateCommonOutput(
   result: LlmCompletionResult,
-  requireToolCalls?: boolean
+  opts: { requireToolCalls?: boolean; requiresStructuredOutput?: boolean }
 ): LlmFallbackReason | null {
-  if (requireToolCalls && result.toolCalls.length === 0) {
+  // 结构化输出（行程/工具调用）被 max_tokens 截断时必然是残缺内容，直接判截断，避免误报 schema 非法
+  if (opts.requiresStructuredOutput && result.finishReason === 'length') {
+    return 'output_truncated';
+  }
+  if (opts.requireToolCalls && result.toolCalls.length === 0) {
     return 'missing_tool_calls';
   }
   for (const call of result.toolCalls) {
@@ -899,7 +920,10 @@ export async function callChatCompletionWithFallback(
             model: cfg.llmFallbackModel,
           });
     const reason =
-      validateCommonOutput(result, requireToolCalls) ??
+      validateCommonOutput(result, {
+        requireToolCalls,
+        requiresStructuredOutput: Boolean(validateCompletion || requireToolCalls),
+      }) ??
       validateCompletion?.(result) ??
       null;
     if (reason) return { ok: false, reason };
@@ -947,7 +971,9 @@ export async function callChatCompletionWithFallback(
     if (cloud.ok) return cloud.result;
     throw new BackendError(
       'LLM_FALLBACK_FAILED',
-      `云端兜底输出仍未通过校验（${cloud.reason}）`,
+      cloud.reason === 'output_truncated'
+        ? '模型输出被长度限制截断（finish_reason=length），请重试或减少行程天数'
+        : `云端兜底输出仍未通过校验（${cloud.reason}）`,
       502
     );
   } catch (err) {

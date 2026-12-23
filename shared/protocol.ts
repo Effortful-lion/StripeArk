@@ -562,3 +562,49 @@ export interface TrainSearchData {
 export const TRAIN_API_ENDPOINTS = {
   SEARCH: '/api/map/trains',
 } as const;
+
+// ==================== 扩展协议：跨城航班精确外部查询 v5 ====================
+// 高德 Web 服务不提供航班时刻/票价接口，因此航班只做「城市→机场解析 + 外部平台精确查询链接」，
+// 后端绝不返回或编造航班号、时刻与票价。
+
+export interface FlightAirport {
+  /** 机场名称（如 "北京首都国际机场"） */
+  name: string;
+  /** 机场所在城市名（如 "北京市"） */
+  city: string;
+  location: Location;
+  /** 与对侧机场的直线距离（公里，缺少任一机场时不返回） */
+  distance_km?: number;
+}
+
+export interface FlightQueryLink {
+  provider: 'ctrip' | 'qunar' | 'google';
+  /** 平台按钮文案（如 "携程机票"） */
+  label: string;
+  /** 已编码的外部平台精确查询链接 */
+  url: string;
+}
+
+export interface FlightSearchQuery {
+  origin: string;
+  destination: string;
+  /** 可选出发日期 "YYYY-MM-DD"，缺省为今天 */
+  date?: string;
+}
+
+export interface FlightSearchData {
+  origin_city: string;
+  destination_city: string;
+  date: string;
+  origin_airport?: FlightAirport;
+  destination_airport?: FlightAirport;
+  /** 两机场直线距离（公里） */
+  distance_km?: number;
+  query_links: FlightQueryLink[];
+  /** 固定免责声明：本页不提供票价与余票，也不生成航班号 */
+  notice: string;
+}
+
+export const FLIGHT_API_ENDPOINTS = {
+  SEARCH: '/api/map/flights',
+} as const;
