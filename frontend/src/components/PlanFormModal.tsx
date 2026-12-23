@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
-import type { TransportMode, TripPlanRequest } from '@/types/protocol';
+import { Calendar, Gauge, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
+import type { TransportMode, TripPace, TripPlanRequest } from '@/types/protocol';
 import { useTripStore } from '@/stores/tripStore';
 import {
   addDaysToDate,
@@ -69,6 +69,7 @@ export const PlanFormModal: React.FC = () => {
   const [travelDays, setTravelDays] = useState(initialDays);
   const [endDate, setEndDate] = useState(addDaysToDate(initialStart, initialDays - 1));
   const [transportation, setTransportation] = useState<TransportMode>('driving');
+  const [pace, setPace] = useState<TripPace>(tripPlan?.days[0]?.pace || 'balanced');
   const [accommodation, setAccommodation] = useState('舒适型酒店');
   const [preferences, setPreferences] = useState<string[]>(['历史文化', '地道美食']);
   const [freeText, setFreeText] = useState('');
@@ -130,6 +131,7 @@ export const PlanFormModal: React.FC = () => {
       accommodation,
       preferences,
       free_text_input: freeText.trim() || undefined,
+      pace,
     };
 
     await generatePlan(payload);
@@ -292,6 +294,50 @@ export const PlanFormModal: React.FC = () => {
                   </option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          {/* 出行体力与节奏滑块 */}
+          <div>
+            <label className="text-xs font-semibold text-slate-700 mb-1.5 flex items-center justify-between">
+              <span className="inline-flex items-center gap-1">
+                <Gauge className="w-3.5 h-3.5 text-blue-600" />
+                出行节奏强度（生成后仍可按天自由伸缩）
+              </span>
+              <span className="text-[11px] font-normal text-slate-500">
+                {pace === 'relaxed'
+                  ? '09:30出发 · 每日2景+正餐'
+                  : pace === 'intensive'
+                  ? '08:00出发 · 每日4~5景高密打卡'
+                  : '09:00出发 · 每日3景劳逸结合'}
+              </span>
+            </label>
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-100 p-1">
+              {(
+                [
+                  { key: 'relaxed', title: '🟢 松弛漫游', sub: '带长辈/不赶路' },
+                  { key: 'balanced', title: '⚖️ 舒适均衡', sub: '经典顺路节奏' },
+                  { key: 'intensive', title: '🔥 特种兵打卡', sub: '高密串联加站' },
+                ] as const
+              ).map((item) => {
+                const active = pace === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => setPace(item.key)}
+                    className={`rounded-lg px-2 py-1.5 text-center transition ${
+                      active
+                        ? 'bg-white text-blue-700 shadow-sm ring-1 ring-blue-500/30'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{item.title}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{item.sub}</div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

@@ -6,6 +6,7 @@ import type {
   StopItem,
   StopKind,
   TransportMode,
+  TripPace,
   TripPlan,
   TripPlanRequest,
 } from '@/types/protocol';
@@ -19,7 +20,8 @@ import {
 } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
 import { recalculateBudget } from '@/utils/budget';
-import { isValidGcj02 } from '@/utils/geo';
+import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+import { recomputeFrontendStopTimes } from '@/utils/stamina';
 
 const STORAGE_KEY = 'trip_planner_v1_state';
 const SAVED_PLANS_KEY = 'trip_planner_saved_plans_v1';
@@ -44,6 +46,39 @@ let planAbortController: AbortController | null = null;
 
 function clonePlan(plan: TripPlan): TripPlan {
   return JSON.parse(JSON.stringify(plan)) as TripPlan;
+}
+
+function cloneStops(stops: StopItem[]): StopItem[] {
+  return JSON.parse(JSON.stringify(stops)) as StopItem[];
+}
+
+function insertStopAtMinDetour(stops: StopItem[], candidate: StopItem): StopItem[] {
+  if (stops.length === 0) return [candidate];
+  const minIdx =
+    stops[0]?.kind === 'meal' && stops[0]?.meal_type === 'breakfast' ? 1 : 0;
+  const maxIdx =
+    stops[stops.length - 1]?.kind === 'meal' &&
+    stops[stops.length - 1]?.meal_type === 'dinner'
+      ? stops.length - 1
+      : stops.length;
+
+  let bestPos = maxIdx;
+  let bestExtra = Number.POSITIVE_INFINITY;
+  for (let pos = minIdx; pos <= maxIdx; pos++) {
+    const prev = stops[pos - 1];
+    const next = stops[pos];
+    const added =
+      (prev ? estimateDistanceMeters(prev.location, candidate.location) : 0) +
+      (next ? estimateDistanceMeters(candidate.location, next.location) : 0) -
+      (prev && next ? estimateDistanceMeters(prev.location, next.location) : 0);
+    if (added < bestExtra) {
+      bestExtra = added;
+      bestPos = pos;
+    }
+  }
+  const out = cloneStops(stops);
+  out.splice(bestPos, 0, candidate);
+  return out;
 }
 
 function abortAllInFlightDayRoutes(): void {
@@ -253,6 +288,8 @@ export interface TripStoreState {
     patch: Partial<Pick<StopItem, 'cost' | 'visit_duration' | 'start_time' | 'description'>>
   ) => void;
   changeDayTransportMode: (dayIndex: number, mode: TransportMode) => void;
+  toggleDayPlanB: (dayIndex: number) => void;
+  changeDayPace: (dayIndex: number, nextPace: TripPace) => void;
   recalculateDayRoute: (
     dayIndex: number,
     opts?: { preserveSegmentsOnError?: boolean }
@@ -611,9 +648,17 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const nextPlan = clonePlan(plan);
     const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex);
     const stop = nextDay?.stops.find((s) => s.id === stopId);
-    if (!stop) return;
+    if (!nextDay || !stop) return;
 
     Object.assign(stop, patch);
+    if (patch.visit_duration !== undefined && patch.start_time === undefined) {
+      nextDay.stops = recomputeFrontendStopTimes(
+        nextDay.stops,
+        nextDay.route_segments,
+        nextDay.date,
+        nextDay.pace ?? 'balanced'
+      );
+    }
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
@@ -634,6 +679,202 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     set({ tripPlan: nextPlan, savedPlans: nextSaved });
     // 仅切换交通方式时站点坐标未变：若偶发网络抖动报错，保留上一版有效贴路折线，绝不置空为 []
     void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: true });
+  },
+
+  toggleDayPlanB: (dayIndex) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const day = plan.days.find((d) => d.day_index === dayIndex);
+    if (!day) return;
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex)!;
+
+    if (nextDay.plan_variant === 'indoor_plan_b') {
+      if (!nextDay.primary_stops_snapshot || nextDay.primary_stops_snapshot.length === 0) {
+        nextDay.plan_variant = 'primary';
+        const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+        set({ tripPlan: nextPlan, savedPlans: nextSaved });
+        return;
+      }
+      nextDay.stops = recomputeFrontendStopTimes(
+        cloneStops(nextDay.primary_stops_snapshot),
+        [],
+        nextDay.date,
+        nextDay.pace ?? 'balanced'
+      );
+      nextDay.plan_variant = 'primary';
+      nextDay.route_segments = [];
+      nextPlan.budget = recalculateBudget(nextPlan.days);
+      nextPlan.updated_at = new Date().toISOString();
+      const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+      set({
+        tripPlan: nextPlan,
+        savedPlans: nextSaved,
+        activeDayIndex: dayIndex,
+        undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+        toastNotice: `Day ${dayIndex} 已切回原主行程 Plan A，正在重算道路折线...`,
+      });
+      void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+      return;
+    }
+
+    const swappable = nextDay.stops.filter((s) => Boolean(s.alt_indoor_stop));
+    if (swappable.length === 0) {
+      const allIndoor = nextDay.stops
+        .filter((s) => s.kind === 'attraction')
+        .every((s) => Boolean(s.is_indoor));
+      set({
+        toastNotice: allIndoor
+          ? `Day ${dayIndex} 景点本身已全部为室内场馆，雨天/高温可直接安心游览`
+          : `Day ${dayIndex} 远郊景区周边 8km 内暂无合适室内替代场馆，建议备好雨具或与晴天日程对调`,
+      });
+      return;
+    }
+
+    nextDay.primary_stops_snapshot = cloneStops(nextDay.stops);
+    const usedPoiIds = new Set(
+      nextDay.stops.filter((s) => !s.alt_indoor_stop).map((s) => s.poi_id)
+    );
+    const replacedNames: string[] = [];
+
+    const planBStops = nextDay.stops.map((s, idx) => {
+      if (s.alt_indoor_stop && !usedPoiIds.has(s.alt_indoor_stop.poi_id)) {
+        usedPoiIds.add(s.alt_indoor_stop.poi_id);
+        replacedNames.push(s.alt_indoor_stop.name);
+        const alt = cloneStops([s.alt_indoor_stop])[0];
+        return {
+          ...alt,
+          id: `d${dayIndex}_pb${idx + 1}_${Date.now().toString(36).slice(-3)}`,
+          is_indoor: true,
+        };
+      }
+      return cloneStops([s])[0];
+    });
+
+    nextDay.stops = recomputeFrontendStopTimes(
+      planBStops,
+      [],
+      nextDay.date,
+      nextDay.pace ?? 'balanced'
+    );
+    nextDay.plan_variant = 'indoor_plan_b';
+    nextDay.route_segments = [];
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      activeDayIndex: dayIndex,
+      selectedStopId: null,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `Day ${dayIndex} 已一键切换室内 Plan B（换入：${replacedNames.join('、')}）`,
+    });
+    void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+  },
+
+  changeDayPace: (dayIndex, nextPace) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const day = plan.days.find((d) => d.day_index === dayIndex);
+    if (!day || (day.pace ?? 'balanced') === nextPace) return;
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex)!;
+
+    if (!nextDay.primary_stops_snapshot || nextDay.primary_stops_snapshot.length === 0) {
+      nextDay.primary_stops_snapshot = cloneStops(nextDay.stops);
+    }
+    const baseline = cloneStops(nextDay.primary_stops_snapshot);
+    let targetStops: StopItem[] = baseline;
+    let paceToast = '';
+
+    if (nextPace === 'relaxed') {
+      const attractions = baseline.filter((s) => s.kind === 'attraction');
+      if (attractions.length > 2) {
+        const scored = attractions.map((att) => {
+          const idx = baseline.findIndex((x) => x.id === att.id);
+          const prev = baseline[idx - 1];
+          const next = baseline[idx + 1];
+          const detourMeters =
+            (prev ? estimateDistanceMeters(prev.location, att.location) : 0) +
+            (next ? estimateDistanceMeters(att.location, next.location) : 0) -
+            (prev && next ? estimateDistanceMeters(prev.location, next.location) : 0);
+          const keepScore = (att.rating ?? 4.4) * 1000 - detourMeters * 0.12;
+          return { id: att.id, keepScore };
+        });
+        scored.sort((a, b) => b.keepScore - a.keepScore);
+        const keepAttIds = new Set(scored.slice(0, 2).map((x) => x.id));
+        targetStops = baseline.filter(
+          (s) =>
+            (s.kind === 'meal' && s.meal_type !== 'snack') || keepAttIds.has(s.id)
+        );
+      } else if (baseline.length > 3) {
+        const snackIdx = baseline.findIndex(
+          (s) => s.kind === 'meal' && s.meal_type === 'snack'
+        );
+        if (snackIdx !== -1) {
+          targetStops = baseline.filter((_, i) => i !== snackIdx);
+        }
+      }
+      paceToast = `Day ${dayIndex} 已切至「松弛漫游」：09:30 出发，精简至 ${targetStops.length} 站轻松不赶路`;
+    } else if (nextPace === 'balanced') {
+      targetStops = baseline;
+      paceToast = `Day ${dayIndex} 已恢复「舒适均衡」基准行程（09:00 出发）`;
+    } else {
+      let expanded = cloneStops(baseline);
+      const seenPoi = new Set(expanded.map((s) => s.poi_id));
+      const extraPool: StopItem[] = [
+        ...(nextDay.backup_stops ?? []),
+        ...baseline
+          .map((s) => s.alt_indoor_stop)
+          .filter((x): x is StopItem => Boolean(x)),
+      ].filter((cand) => cand.poi_id && !seenPoi.has(cand.poi_id));
+
+      const currentAttCount = expanded.filter((s) => s.kind === 'attraction').length;
+      const addQuota = Math.max(1, Math.min(2, 5 - currentAttCount));
+      const addedNames: string[] = [];
+
+      for (const cand of extraPool.slice(0, addQuota)) {
+        seenPoi.add(cand.poi_id);
+        addedNames.push(cand.name);
+        expanded = insertStopAtMinDetour(expanded, {
+          ...cloneStops([cand])[0],
+          id: `d${dayIndex}_int_${Date.now().toString(36).slice(-3)}_${addedNames.length}`,
+        });
+      }
+      targetStops = expanded;
+      paceToast =
+        addedNames.length > 0
+          ? `Day ${dayIndex} 已切至「特种兵打卡」：08:00 出发，顺路加站「${addedNames.join('、')}」`
+          : `Day ${dayIndex} 已切至「特种兵紧凑时间轴」（08:00 出发，可点下方按钮继续加站）`;
+    }
+
+    nextDay.pace = nextPace;
+    nextDay.plan_variant = 'primary';
+    nextDay.stops = recomputeFrontendStopTimes(
+      targetStops,
+      [],
+      nextDay.date,
+      nextPace
+    );
+    nextDay.route_segments = [];
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      activeDayIndex: dayIndex,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: paceToast,
+    });
+    void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
   },
 
   recalculateDayRoute: async (dayIndex, opts) => {
@@ -715,6 +956,12 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       const targetDay = updated.days.find((d) => d.day_index === dayIndex);
       if (targetDay) {
         targetDay.route_segments = remappedSegments;
+        targetDay.stops = recomputeFrontendStopTimes(
+          targetDay.stops,
+          remappedSegments,
+          targetDay.date,
+          targetDay.pace ?? 'balanced'
+        );
       }
       updated.budget = recalculateBudget(updated.days);
       updated.updated_at = new Date().toISOString();

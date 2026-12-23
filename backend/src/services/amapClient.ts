@@ -1067,6 +1067,9 @@ function mapRawPoiToItem(rawInput: unknown): POIItem | null {
     ),
     image_url: firstPhoto,
     tel: cleanOptionalStr(raw.tel),
+    open_time:
+      cleanOptionalStr(bizExt?.open_time) ??
+      cleanOptionalStr(bizExt?.opentime2),
   };
 }
 
@@ -1086,7 +1089,7 @@ export async function searchAmapPois(
     Math.max(1000, query.radiusMeters ?? (explicitCenter ? 5000 : 15_000))
   );
 
-  const cacheKey = `poi:v4:${destCtx.adcode}:${cleanKw}:${
+  const cacheKey = `poi:v5:${destCtx.adcode}:${cleanKw}:${
     locCenter ? `${locCenter.lng.toFixed(4)},${locCenter.lat.toFixed(4)}:${radius}` : ''
   }:${limit}`;
   const cached = getCachedJson<POIItem[]>(cacheKey);

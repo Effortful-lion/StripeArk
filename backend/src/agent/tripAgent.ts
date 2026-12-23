@@ -1,6 +1,7 @@
 import type {
   DayPlan,
   HotelInfo,
+  Location,
   MealType,
   POIItem,
   StopItem,
@@ -8,8 +9,10 @@ import type {
   TransportMode,
   TripChatData,
   TripChatRequest,
+  TripPace,
   TripPlan,
   TripPlanRequest,
+  WeatherInfo,
 } from '../../../shared/protocol.ts';
 import {
   calculateMultiPointRoute,
@@ -26,7 +29,13 @@ import {
 import { isValidCoord } from '../utils/amapNormalize.ts';
 import { BackendError } from '../utils/httpServer.ts';
 import {
+  isIndoorPoi,
+  recomputeDayTimelineAndWarnings,
+  trySwapStopsForTimeWindows,
+} from '../utils/timeWindow.ts';
+import {
   computeAuthoritativeBudget,
+  haversineMeters,
   optimizeDayStopsIfDetour,
 } from '../utils/tspOptimizer.ts';
 
@@ -138,10 +147,14 @@ class CandidateRegistry {
       .map(({ ref, poi }) => {
         const ratingStr = poi.rating ? `评分:${poi.rating}` : '';
         const costStr = poi.cost !== undefined ? `参考价:¥${poi.cost}` : '';
+        const openStr = poi.open_time ? `开放:${poi.open_time.slice(0, 26)}` : '';
+        const envStr = isIndoorPoi(poi.name, poi.category) ? '空间:室内' : '';
         const areaHint = `方位:(${poi.location.lng.toFixed(3)},${poi.location.lat.toFixed(3)})`;
         return `${ref} | ${poi.name} | 类别:${poi.category} | 地址:${poi.address} | ${[
           ratingStr,
           costStr,
+          openStr,
+          envStr,
           areaHint,
         ]
           .filter(Boolean)
@@ -196,6 +209,37 @@ function sanitizeMode(raw?: string, fallback: TransportMode = 'driving'): Transp
     return raw;
   }
   return fallback;
+}
+
+function sanitizePace(raw?: string, fallback: TripPace = 'balanced'): TripPace {
+  if (raw === 'relaxed' || raw === 'balanced' || raw === 'intensive') {
+    return raw;
+  }
+  return fallback;
+}
+
+function describePacePromptRule(pace: TripPace): string {
+  if (pace === 'relaxed') {
+    return '松弛漫游档（relaxed）：每日 09:30 左右从容出发，严格控制在 2 个核心高分景点 + 1~2 顿地道正餐，单站留足沉浸体验时间，少赶路不折腾';
+  }
+  if (pace === 'intensive') {
+    return '特种兵高密打卡档（intensive）：每日 08:00 早起出发，安排 4~5 个顺路精华景点 + 1~2 顿特色美食/小吃穿插，高效串联同片区地标';
+  }
+  return '舒适均衡档（balanced）：每日 09:00 出发，安排 3 个经典景点 + 1~2 顿地道餐饮穿插，劳逸结合';
+}
+
+function detectDayWeatherAlert(w?: WeatherInfo): string | undefined {
+  if (!w) return undefined;
+  if (/(雨|雪|雷|雹|暴|台风|沙尘)/.test(w.day_weather)) {
+    return `预报白天${w.day_weather}（${w.night_temp}~${w.day_temp}°C），已为你配好同片区室内 Plan B 备选`;
+  }
+  if (w.day_temp >= 35) {
+    return `高温 ${w.day_temp}°C 预警，午后可一键切换同片区室内避暑 Plan B`;
+  }
+  if (w.day_temp <= -5) {
+    return `低温 ${w.night_temp}~${w.day_temp}°C，可一键切换同片区室内保暖场馆 Plan B`;
+  }
+  return undefined;
 }
 
 function sanitizeMealType(raw?: string): MealType | undefined {
@@ -315,6 +359,149 @@ async function resolveCandidateWithRescue(
   return null;
 }
 
+function buildBackupOrIndoorStop(
+  poi: POIItem,
+  idPrefix: string,
+  note: string
+): StopItem {
+  const freeBlock =
+    /(步行街|商业街|特色商业街|城市广场|商场|购物中心|综合市场)/.test(poi.category) ||
+    (/(步行街|商业街)/.test(poi.name) &&
+      !/(景区|乐园|海底|游船|剧场|博物)/.test(poi.name));
+  return {
+    id: `${idPrefix}_${poi.poi_id.slice(-4)}`,
+    poi_id: poi.poi_id,
+    kind: 'attraction',
+    name: poi.name,
+    address: poi.address,
+    location: poi.location,
+    visit_duration: 90,
+    cost: freeBlock ? 0 : Math.max(0, Math.round(poi.cost ?? 0)),
+    rating: poi.rating,
+    image_url: poi.image_url?.startsWith('http://')
+      ? `https://${poi.image_url.slice(7)}`
+      : poi.image_url,
+    description: `${poi.category} · ${note}`,
+    open_time: poi.open_time,
+    is_indoor: isIndoorPoi(poi.name, poi.category),
+  };
+}
+
+function attachIndoorPlanBAndBackups(
+  days: DayPlan[],
+  registry: CandidateRegistry,
+  weatherList?: WeatherInfo[]
+): void {
+  const usedPoiIds = new Set<string>();
+  for (const day of days) {
+    if (day.hotel?.poi_id) usedPoiIds.add(day.hotel.poi_id);
+    for (const st of day.stops) {
+      if (st.poi_id) usedPoiIds.add(st.poi_id);
+    }
+  }
+
+  const isHotelOrFoodPoi = (p: POIItem) =>
+    /(酒店|宾馆|民宿|客栈|旅馆|餐饮|美食|小吃|快餐|火锅|烧烤|面馆)/.test(p.category);
+
+  const unusedAttractions = registry
+    .allEntries()
+    .map((e) => e.poi)
+    .filter(
+      (p) =>
+        p.poi_id &&
+        !usedPoiIds.has(p.poi_id) &&
+        isValidCoord(p.location) &&
+        !isHotelOrFoodPoi(p)
+    );
+
+  const claimedIndoorIds = new Set<string>();
+  const claimedBackupIds = new Set<string>();
+
+  for (const day of days) {
+    const matchedWeather =
+      weatherList?.find((w) => w.date === day.date) ??
+      weatherList?.[day.day_index - 1];
+    const alert = detectDayWeatherAlert(matchedWeather);
+    if (alert) {
+      day.weather_alert = alert;
+    }
+
+    // 1. 为当日每个纯户外景点配对 8km 内最近的室内场馆作为 Plan B 替补
+    for (const stop of day.stops) {
+      if (stop.kind !== 'attraction' || stop.is_indoor || stop.alt_indoor_stop) {
+        continue;
+      }
+      let bestIndoor: POIItem | null = null;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const cand of unusedAttractions) {
+        if (claimedIndoorIds.has(cand.poi_id)) continue;
+        if (!isIndoorPoi(cand.name, cand.category)) continue;
+        const dist = haversineMeters(stop.location, cand.location);
+        if (dist <= 8000 && dist < bestDist) {
+          bestDist = dist;
+          bestIndoor = cand;
+        }
+      }
+      if (bestIndoor) {
+        claimedIndoorIds.add(bestIndoor.poi_id);
+        const distKm = (bestDist / 1000).toFixed(1);
+        stop.alt_indoor_stop = buildBackupOrIndoorStop(
+          bestIndoor,
+          `d${day.day_index}_planb`,
+          `距「${stop.name}」${distKm}km 的同片区室内雨天/避暑替代方案`
+        );
+      }
+    }
+
+    // 2. 预埋 1~2 个同片区 10km 内高分顺路候补景点，供前端切“特种兵”档位时秒级插入
+    if (!day.backup_stops || day.backup_stops.length === 0) {
+      const anchorLoc: Location | undefined =
+        day.stops.length > 0
+          ? {
+              lng:
+                day.stops.reduce((s, x) => s + x.location.lng, 0) /
+                day.stops.length,
+              lat:
+                day.stops.reduce((s, x) => s + x.location.lat, 0) /
+                day.stops.length,
+            }
+          : day.hotel?.location;
+
+      if (anchorLoc && isValidCoord(anchorLoc)) {
+        const rankedBackups = unusedAttractions
+          .filter(
+            (p) =>
+              !claimedIndoorIds.has(p.poi_id) &&
+              !claimedBackupIds.has(p.poi_id)
+          )
+          .map((p) => ({
+            poi: p,
+            dist: haversineMeters(anchorLoc, p.location),
+          }))
+          .filter((x) => x.dist <= 12_000)
+          .sort(
+            (a, b) =>
+              (b.poi.rating ?? 4.3) * 10 -
+              b.dist / 1000 -
+              ((a.poi.rating ?? 4.3) * 10 - a.dist / 1000)
+          )
+          .slice(0, 2);
+
+        if (rankedBackups.length > 0) {
+          day.backup_stops = rankedBackups.map(({ poi }, bIdx) => {
+            claimedBackupIds.add(poi.poi_id);
+            return buildBackupOrIndoorStop(
+              poi,
+              `d${day.day_index}_bk${bIdx + 1}`,
+              '同片区高口碑顺路加站推荐'
+            );
+          });
+        }
+      }
+    }
+  }
+}
+
 async function materializeDaysFromSubmission(params: {
   submission: DraftPlanSubmission;
   displayCity: string;
@@ -323,6 +510,8 @@ async function materializeDaysFromSubmission(params: {
   startDate: string;
   travelDays: number;
   defaultMode: TransportMode;
+  defaultPace?: TripPace;
+  weatherList?: WeatherInfo[];
   accommodationLabel: string;
   registry: CandidateRegistry;
   previousDays?: DayPlan[];
@@ -336,6 +525,8 @@ async function materializeDaysFromSubmission(params: {
     startDate,
     travelDays,
     defaultMode,
+    defaultPace,
+    weatherList,
     accommodationLabel,
     registry,
     previousDays,
@@ -354,9 +545,14 @@ async function materializeDaysFromSubmission(params: {
     const draftDay =
       rawDays.find((x) => Number(x.day_index) === d) ?? rawDays[d - 1];
     const prevDay = previousDays?.find((p) => p.day_index === d);
+    const dayDate = addDays(startDate, d - 1);
     const mode = sanitizeMode(
       draftDay?.transportation,
       prevDay?.transportation ?? defaultMode
+    );
+    const effectivePace = sanitizePace(
+      prevDay?.pace,
+      defaultPace ?? 'balanced'
     );
 
     let hotelInfo: HotelInfo | undefined = prevDay?.hotel;
@@ -400,6 +596,9 @@ async function materializeDaysFromSubmission(params: {
     const defaultSlots = ['09:00', '12:00', '14:00', '16:30', '18:30'];
 
     for (const [idx, ds] of (draftDay?.stops ?? []).entries()) {
+      const prevExistingStop = prevDay?.stops.find(
+        (ps) => ps.poi_id === ds.ref_id || `keep_${ps.id}` === ds.ref_id
+      );
       const poi = await resolveCandidateWithRescue(
         { ref_id: ds.ref_id, name: ds.name },
         searchCityScope,
@@ -419,6 +618,9 @@ async function materializeDaysFromSubmission(params: {
       const normalizedCost = isFreeStreetOrPlaza
         ? 0
         : Math.max(0, Math.round(Number(ds.cost ?? poi.cost ?? 0) || 0));
+      const openTime = poi.open_time ?? prevExistingStop?.open_time;
+      const indoorFlag =
+        kind === 'meal' ? true : isIndoorPoi(poi.name, poi.category);
 
       resolvedStops.push({
         id: `d${d}_s${idx + 1}_${poi.poi_id.slice(-4)}`,
@@ -444,6 +646,9 @@ async function materializeDaysFromSubmission(params: {
         description:
           (ds.description || '').trim() ||
           `${poi.category} · 高德高口碑推荐点位`,
+        open_time: openTime,
+        is_indoor: indoorFlag,
+        alt_indoor_stop: prevExistingStop?.alt_indoor_stop,
       });
     }
 
@@ -458,10 +663,11 @@ async function materializeDaysFromSubmission(params: {
           .filter((p) => !p.category.includes('酒店') && !seenPoiInDay.has(p.poi_id))
           .slice(0, 3);
         unused.forEach((p, idx) => {
+          const isMealPoi = p.category.includes('餐') || p.category.includes('小吃');
           resolvedStops.push({
             id: `d${d}_fallback_${idx + 1}`,
             poi_id: p.poi_id,
-            kind: p.category.includes('餐') || p.category.includes('小吃') ? 'meal' : 'attraction',
+            kind: isMealPoi ? 'meal' : 'attraction',
             meal_type: p.category.includes('餐') ? 'lunch' : undefined,
             name: p.name,
             address: p.address,
@@ -472,6 +678,8 @@ async function materializeDaysFromSubmission(params: {
             rating: p.rating,
             image_url: p.image_url,
             description: `${displayCity}热门顺路打卡点`,
+            open_time: p.open_time,
+            is_indoor: isMealPoi ? true : isIndoorPoi(p.name, p.category),
           });
         });
       }
@@ -479,7 +687,9 @@ async function materializeDaysFromSubmission(params: {
 
     const orderedStops = previousDays
       ? resolvedStops
-      : optimizeDayStopsIfDetour(resolvedStops, hotelInfo?.location);
+      : trySwapStopsForTimeWindows(
+          optimizeDayStopsIfDetour(resolvedStops, hotelInfo?.location)
+        );
 
     const prevSignature = prevDay
       ? `${prevDay.transportation}::${prevDay.stops.map((s) => s.poi_id).join('>')}`
@@ -503,20 +713,32 @@ async function materializeDaysFromSubmission(params: {
       }
     }
 
+    const timedStops = recomputeDayTimelineAndWarnings(
+      orderedStops,
+      routeSegments,
+      dayDate,
+      effectivePace
+    );
+
     resultDays.push({
       day_index: d,
-      date: addDays(startDate, d - 1),
+      date: dayDate,
       description:
         (draftDay?.description || '').trim() ||
         prevDay?.description ||
         `${displayCity}第 ${d} 天精选路线`,
       transportation: mode,
       hotel: hotelInfo,
-      stops: orderedStops,
+      stops: timedStops,
       route_segments: routeSegments,
+      pace: effectivePace,
+      plan_variant: prevDay?.plan_variant ?? 'primary',
+      weather_alert: prevDay?.weather_alert,
+      backup_stops: prevDay?.backup_stops,
     });
   }
 
+  attachIndoorPlanBAndBackups(resultDays, registry, weatherList);
   return resultDays;
 }
 
@@ -636,6 +858,7 @@ export async function planTripWithAgent(
   const startDate = normalizeDateStr(req.start_date);
   const endDate = addDays(startDate, travelDays - 1);
   const mode = sanitizeMode(req.transportation, 'driving');
+  const pace = sanitizePace(req.pace, 'balanced');
   const prefs = Array.isArray(req.preferences) ? req.preferences.filter(Boolean) : [];
 
   const registry = new CandidateRegistry();
@@ -672,6 +895,20 @@ export async function planTripWithAgent(
     }
   }
 
+  // 若当前候选库中室内场馆不足 4 个，仅补发 1 次室内场馆检索用于雨天/避暑 Plan B 替补池
+  const currentIndoorCount = registry
+    .allEntries()
+    .filter(({ poi }) => isIndoorPoi(poi.name, poi.category)).length;
+  if (currentIndoorCount < 4 && registry.allEntries().length > 0) {
+    const indoorPois = await searchAmapPois(
+      { keywords: '博物馆 美术馆 非遗馆 展览馆 老茶馆', city: searchScope, limit: 8 },
+      signal
+    ).catch(() => []);
+    for (const ip of indoorPois) {
+      registry.register(ip);
+    }
+  }
+
   if (registry.allEntries().length === 0) {
     throw new BackendError(
       'AMAP_UPSTREAM_ERROR',
@@ -691,23 +928,25 @@ export async function planTripWithAgent(
     .filter(Boolean)
     .join(' · ');
 
-  const systemPrompt = `你是资深国内旅行路线规划师。你必须基于高德地图真实候选点库为用户规划顺路、节奏舒适、吃玩结合的多日行程。
+  const systemPrompt = `你是资深国内旅行路线规划师。你必须基于高德地图真实候选点库为用户规划顺路、节奏匹配、吃玩结合的多日行程。
 硬性规则：
 1. 只能引用候选列表中的短 ID（如 ref_1, ref_2）；若用户的额外要求提到了候选表里没有的具体地点/美食，请先调用 search_more_places 检索拿到真实 ref_* 后再排入行程。
-2. 每天安排 3~5 个有序站点（将景点 kind="attraction" 与午餐/晚餐/小吃 kind="meal" 按真实游玩时间轴穿插编排，利用候选表中的方位近似值把同一片区的点排在同一天，杜绝跨城折返跑）。
-3. 严禁跨区县百公里折返就餐：候选地址前缀已标明所属区县（如“宝塔区·...”、“周至县·...”），所有餐饮站点必须与相邻景点位于同一区县或顺路 5km 圈内；若安排远郊县级大景区，须调用 search_more_places 传 around_ref_id 搜索该景区周边顺路餐饮，或回主城区再就餐，严禁跨到另一个郊县只为吃顿饭。
-4. 费用准则：开放式步行街、商业街、城市广场、免费公园或免费公立博物馆的门票（kind="attraction" 的 cost）必须填 0，切勿把街区购物或餐饮人均消费算作景点门票。
-5. 编排完成后必须调用 submit_trip_plan 工具提交完整 ${travelDays} 天计划（day_index 从 1 到 ${travelDays}）。`;
+2. 节奏与密度硬约束：${describePacePromptRule(pace)}。将景点 kind="attraction" 与午餐/晚餐/小吃 kind="meal" 按真实时间轴穿插编排，利用方位近似值把同一片区的点排在同一天，杜绝跨城折返跑。
+3. 营业时间窗与闭馆规避：留意候选表中的开放时段与公立博物馆“周一闭馆”规律（出行日逢周一避开闭馆公立馆；17:00~17:30 闭馆的场馆务必排在上午或午后首站，全天开放的古街/江滩/夜景排在傍晚）。
+4. 严禁跨区县百公里折返就餐：候选地址前缀已标明所属区县（如“宝塔区·...”、“周至县·...”），所有餐饮站点必须与相邻景点位于同一区县或顺路 5km 圈内；若安排远郊县级大景区，须调用 search_more_places 传 around_ref_id 搜索该景区周边顺路餐饮，或回主城区再就餐。
+5. 费用准则：开放式步行街、商业街、城市广场、免费公园或免费公立博物馆的门票（kind="attraction" 的 cost）必须填 0。
+6. 编排完成后必须调用 submit_trip_plan 工具提交完整 ${travelDays} 天计划（day_index 从 1 到 ${travelDays}）。`;
 
   const userPrompt = `请规划「${rawDest}」（所属行政区：${adminRegionNote || destCtx.cityName}）${travelDays} 日旅行路线：
 - 日期：${startDate} 至 ${endDate}（共 ${travelDays} 天）
+- 出行节奏档位：${pace}（${describePacePromptRule(pace)}）
 - 主要交通：${mode}
 - 住宿偏好：${req.accommodation || '舒适型酒店'}
 - 旅行偏好标签：${prefs.join('、') || '经典人文与地道美食'}
 - 用户额外要求：${req.free_text_input?.trim() || '无'}
 - 目的地天气预报：${weatherSummary}
 
-【高德真实候选地点库（短ID | 名称 | 类别 | 地址 | 评分/参考价/方位）】
+【高德真实候选地点库（短ID | 名称 | 类别 | 地址 | 评分/参考价/开放时间/空间/方位）】
 ${registry.formatCatalogLines()}`;
 
   const { submission } = await runAgentLoop({
@@ -737,6 +976,8 @@ ${registry.formatCatalogLines()}`;
     startDate,
     travelDays,
     defaultMode: mode,
+    defaultPace: pace,
+    weatherList,
     accommodationLabel: req.accommodation || '舒适型酒店',
     registry,
     signal,

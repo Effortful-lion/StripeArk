@@ -1,10 +1,12 @@
 import React from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
   Clock,
+  CloudRain,
   ExternalLink,
   Hotel,
   Info,
@@ -12,9 +14,15 @@ import {
   Navigation,
   Plus,
   RefreshCw,
+  Sun,
   Trash2,
 } from 'lucide-react';
-import type { DayPlan, RouteTransferStep, TransportMode } from '@/types/protocol';
+import type {
+  DayPlan,
+  RouteTransferStep,
+  TransportMode,
+  TripPace,
+} from '@/types/protocol';
 import { useChatStore } from '@/stores/chatStore';
 import { useTripStore } from '@/stores/tripStore';
 import {
@@ -31,10 +39,17 @@ import {
   estimateDistanceMeters,
   isValidGcj02,
 } from '@/utils/geo';
+import { computeDayStamina } from '@/utils/stamina';
 
 interface DayTimelineProps {
   day: DayPlan;
 }
+
+const PACE_OPTIONS: Array<{ key: TripPace; label: string; tip: string }> = [
+  { key: 'relaxed', label: '松弛', tip: '09:30出发 · 精简次优站，轻松不赶路' },
+  { key: 'balanced', label: '均衡', tip: '09:00出发 · 恢复标准均衡行程' },
+  { key: 'intensive', label: '特种兵', tip: '08:00出发 · 自动顺路插入同片区高分候补点' },
+];
 
 function getStepBadgeStyle(kind: RouteTransferStep['kind']): {
   icon: string;
@@ -88,56 +103,162 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
   const removeStop = useTripStore((s) => s.removeStop);
   const updateStopMeta = useTripStore((s) => s.updateStopMeta);
   const changeDayTransportMode = useTripStore((s) => s.changeDayTransportMode);
+  const toggleDayPlanB = useTripStore((s) => s.toggleDayPlanB);
+  const changeDayPace = useTripStore((s) => s.changeDayPace);
   const recalculateDayRoute = useTripStore((s) => s.recalculateDayRoute);
 
   const editLocked = isGeneratingPlan || isChatSending;
   const color = getDayColor(day.day_index);
+  const stamina = computeDayStamina(day);
+  const currentPace: TripPace = day.pace ?? 'balanced';
+  const isPlanBActive = day.plan_variant === 'indoor_plan_b';
+  const hasIndoorBackup = day.stops.some((s) => Boolean(s.alt_indoor_stop));
+  const showPlanBToggle =
+    isPlanBActive || hasIndoorBackup || Boolean(day.weather_alert);
 
   return (
     <article className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-sm space-y-3">
       {/* 当日标题与独立拆分的 4 类交通方式切换 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
-        <div className="flex items-center gap-2 min-w-0">
-          <span
-            className="px-2.5 py-1 rounded-full text-xs font-bold text-white shrink-0"
-            style={{ backgroundColor: color.main }}
-          >
-            Day {day.day_index}
-          </span>
-          <div className="min-w-0">
-            <h3 className="text-sm font-bold text-slate-900 truncate">
-              {day.description || `第 ${day.day_index} 天行程`}
-            </h3>
-            <p className="text-[11px] text-slate-500">{day.date}</p>
+      <div className="space-y-2 pb-2.5 border-b border-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="px-2.5 py-1 rounded-full text-xs font-bold text-white shrink-0"
+              style={{ backgroundColor: color.main }}
+            >
+              Day {day.day_index}
+            </span>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-900 truncate">
+                {day.description || `第 ${day.day_index} 天行程`}
+              </h3>
+              <p className="text-[11px] text-slate-500">{day.date}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 no-print">
+            {recalculating && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 font-medium">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                算路中
+              </span>
+            )}
+            <select
+              disabled={editLocked}
+              value={day.transportation}
+              onChange={(e) =>
+                changeDayTransportMode(
+                  day.day_index,
+                  e.target.value as TransportMode
+                )
+              }
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              title="切换当日交通方式并自动重算真实道路折线与换乘步骤"
+            >
+              <option value="driving">打车 / 自驾</option>
+              <option value="subway">地铁优先</option>
+              <option value="bus">纯公交</option>
+              <option value="walking">步行漫游</option>
+              {day.transportation === 'transit' && (
+                <option value="transit">公共交通(综合)</option>
+              )}
+            </select>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 no-print">
-          {recalculating && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 font-medium">
-              <Loader2 className="w-3 h-3 animate-spin" />
-              算路中
+        {/* 第二行控制条：实时体力步数量化徽章 + 三档节奏秒切滑块 + 室内 Plan B 开关 */}
+        {day.stops.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${stamina.badgeCls}`}
+              title={`预计全天步行 ${stamina.walkKm}km · 公共交通乘坐/换乘 ${stamina.transferCount} 次 · 在途通勤约 ${stamina.transitMinutes} 分钟`}
+            >
+              <Activity className="w-3 h-3 shrink-0" />
+              <span>
+                {stamina.label} · 约 {stamina.estimatedSteps.toLocaleString()} 步 (
+                {stamina.score}分)
+              </span>
             </span>
-          )}
-          <select
-            disabled={editLocked}
-            value={day.transportation}
-            onChange={(e) =>
-              changeDayTransportMode(day.day_index, e.target.value as TransportMode)
-            }
-            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
-            title="切换当日交通方式并自动重算真实道路折线与换乘步骤"
-          >
-            <option value="driving">打车 / 自驾</option>
-            <option value="subway">地铁优先</option>
-            <option value="bus">纯公交</option>
-            <option value="walking">步行漫游</option>
-            {day.transportation === 'transit' && (
-              <option value="transit">公共交通(综合)</option>
-            )}
-          </select>
-        </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 no-print">
+              <div
+                className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200/80"
+                title="零等待按天调整行程松紧度（自动增减站点并重算折线）"
+              >
+                {PACE_OPTIONS.map((opt) => {
+                  const active = currentPace === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={editLocked || recalculating}
+                      onClick={() => changeDayPace(day.day_index, opt.key)}
+                      title={opt.tip}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition disabled:opacity-40 ${
+                        active
+                          ? 'bg-white text-blue-700 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {showPlanBToggle && (
+                <button
+                  type="button"
+                  disabled={editLocked || recalculating}
+                  onClick={() => toggleDayPlanB(day.day_index)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition disabled:opacity-40 ${
+                    isPlanBActive
+                      ? 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700'
+                      : 'bg-sky-50 text-sky-800 border-sky-200 hover:bg-sky-100'
+                  }`}
+                  title={
+                    isPlanBActive
+                      ? '当前为室内雨天/避暑 Plan B，点击无损切回原主方案 Plan A'
+                      : '一键将当日户外景点替换为同片区室内场馆 Plan B 并重绘折线'
+                  }
+                >
+                  {isPlanBActive ? (
+                    <>
+                      <Sun className="w-3 h-3" />
+                      <span>切回户外 Plan A</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudRain className="w-3 h-3" />
+                      <span>室内 Plan B</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* 恶劣天气 / 高温预警与双轨一键切换横幅 */}
+      {day.weather_alert && (
+        <div className="no-print rounded-xl bg-sky-50 border border-sky-200/90 px-3 py-2 flex items-center justify-between gap-2 text-xs text-sky-900">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <CloudRain className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+            <span className="truncate font-medium">{day.weather_alert}</span>
+          </div>
+          {(hasIndoorBackup || isPlanBActive) && (
+            <button
+              type="button"
+              disabled={editLocked || recalculating}
+              onClick={() => toggleDayPlanB(day.day_index)}
+              className="px-2 py-0.5 rounded-md bg-white border border-sky-300 text-[11px] font-semibold text-sky-800 hover:bg-sky-100/60 shrink-0"
+            >
+              {isPlanBActive ? '恢复原方案' : '一键切室内'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 算路失败保留站点顺序，提供非破坏性一键重试条 */}
       {routeError && (
@@ -200,7 +321,10 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
           const modeChanged =
             matchedSeg &&
             matchedSeg.mode !== day.transportation &&
-            !(day.transportation === 'transit' && (matchedSeg.mode === 'subway' || matchedSeg.mode === 'bus'));
+            !(
+              day.transportation === 'transit' &&
+              (matchedSeg.mode === 'subway' || matchedSeg.mode === 'bus')
+            );
 
           return (
             <React.Fragment key={stop.id}>
@@ -241,7 +365,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                           {idx + 1}
                         </span>
                         {stop.start_time && (
-                          <span className="text-[11px] font-semibold text-slate-500">
+                          <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
                             {stop.start_time}
                           </span>
                         )}
@@ -259,6 +383,11 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                             ? `🍜 ${formatMealLabel(stop.meal_type)}`
                             : '📍 景点'}
                         </span>
+                        {stop.kind === 'attraction' && stop.is_indoor && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                            🏛️ 室内
+                          </span>
+                        )}
                         {!coordValid && (
                           <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
                             <AlertTriangle className="w-3 h-3" />
@@ -274,12 +403,36 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                       )}
                     </div>
 
-                    <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                      {stop.address}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-0.5">
+                      <span className="truncate">{stop.address}</span>
+                      {stop.open_time && (
+                        <span className="text-slate-500 shrink-0">
+                          · 🕒 开放：{stop.open_time.slice(0, 28)}
+                        </span>
+                      )}
+                    </div>
+
                     <p className="text-xs text-slate-700 line-clamp-2 mt-1 leading-relaxed">
                       {stop.description}
                     </p>
+
+                    {/* 营业时间窗 / 周一闭馆实时预警条 */}
+                    {stop.time_warning && (
+                      <div className="mt-1.5 rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start gap-1.5 leading-snug">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>{stop.time_warning}</span>
+                      </div>
+                    )}
+
+                    {/* 户外站点已绑定的同片区室内 Plan B 备选提示 */}
+                    {!isPlanBActive && stop.alt_indoor_stop && (
+                      <div className="mt-1 text-[11px] text-sky-700 flex items-center gap-1 truncate">
+                        <CloudRain className="w-3 h-3 shrink-0" />
+                        <span className="truncate">
+                          雨天/避暑备选：<strong>{stop.alt_indoor_stop.name}</strong>
+                        </span>
+                      </div>
+                    )}
 
                     {/* 底部时长/花费微调与操作按钮栏 */}
                     <div
@@ -298,7 +451,10 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                             value={stop.visit_duration}
                             onChange={(e) =>
                               updateStopMeta(day.day_index, stop.id, {
-                                visit_duration: Math.max(10, Number(e.target.value) || 30),
+                                visit_duration: Math.max(
+                                  10,
+                                  Number(e.target.value) || 30
+                                ),
                               })
                             }
                             className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center text-[11px] font-semibold"
@@ -354,7 +510,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                           disabled={editLocked || idx === 0}
                           onClick={() => moveStop(day.day_index, idx, 'up')}
                           className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
-                          title="上移一站（自动重算路线）"
+                          title="上移一站（自动重算路线与到达时间）"
                         >
                           <ArrowUp className="w-3.5 h-3.5" />
                         </button>
@@ -363,7 +519,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                           disabled={editLocked || idx === day.stops.length - 1}
                           onClick={() => moveStop(day.day_index, idx, 'down')}
                           className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
-                          title="下移一站（自动重算路线）"
+                          title="下移一站（自动重算路线与到达时间）"
                         >
                           <ArrowDown className="w-3.5 h-3.5" />
                         </button>

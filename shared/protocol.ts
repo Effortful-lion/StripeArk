@@ -65,6 +65,9 @@ export interface Location {
 /** 出行交通方式：驾车/打车 | 步行 | 地铁优先 | 纯公交 | 综合公共交通(旧数据向后兼容) */
 export type TransportMode = 'driving' | 'walking' | 'subway' | 'bus' | 'transit';
 
+/** 出行节奏强度档位：松弛漫游 | 舒适均衡 | 特种兵高密打卡 */
+export type TripPace = 'relaxed' | 'balanced' | 'intensive';
+
 /** 餐饮时段类型 */
 export type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack';
 
@@ -144,6 +147,14 @@ export interface StopItem {
   image_url?: string;
   /** 推荐理由、游玩看点或必点特色菜 */
   description: string;
+  /** 高德营业时间原文（如 "08:30-17:30" 或 "周一闭馆"） */
+  open_time?: string;
+  /** 基于真实通行耗时与营业时间窗推算的闭馆/晚到风险提示 */
+  time_warning?: string;
+  /** 是否为室内场馆（博物馆/展览馆/茶馆/商场等雨天友好点位） */
+  is_indoor?: boolean;
+  /** 生成期预配对的同片区 5~8km 内室内替代站点（供雨天/高温 Plan B 秒切） */
+  alt_indoor_stop?: StopItem;
 }
 
 /** 当日推荐落脚酒店 */
@@ -175,6 +186,16 @@ export interface DayPlan {
   stops: StopItem[];
   /** 与 stops 相邻站点一一对应的真实马路折线段（长度为 max(0, stops.length - 1)） */
   route_segments: RouteSegment[];
+  /** 当日节奏档位：松弛 | 均衡 | 特种兵 */
+  pace?: TripPace;
+  /** 当日当前激活的方案轨：主行程 Plan A | 雨天/避暑室内 Plan B */
+  plan_variant?: 'primary' | 'indoor_plan_b';
+  /** 当日恶劣天气或高温/严寒预警说明 */
+  weather_alert?: string;
+  /** 切换 Plan B 或松弛减负前保存的主行程完整快照（支持随时无损切回） */
+  primary_stops_snapshot?: StopItem[];
+  /** 生成期预留的同片区高分顺路候补点（供切向“特种兵”档位时秒级插入） */
+  backup_stops?: StopItem[];
 }
 
 /** 单日天气预报 */
@@ -230,6 +251,7 @@ export interface TripPlanRequest {
   accommodation: string;
   preferences: string[];
   free_text_input?: string;
+  pace?: TripPace;
 }
 
 export interface ChatMessage {
@@ -280,6 +302,7 @@ export interface POIItem {
   cost?: number;
   image_url?: string;
   tel?: string;
+  open_time?: string;
 }
 
 export interface POIDetail extends POIItem {
