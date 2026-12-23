@@ -34,6 +34,7 @@ if ! mv -Tf "$CURRENT.tmp" "$CURRENT" 2>/dev/null; then
   ln -sfn "$TARGET_DIR" "$CURRENT"
   rm -f "$CURRENT.tmp"
 fi
-"$SUPERVISORCTL" -c "$SUPERVISOR_CONF" restart stripeark-backend >/dev/null
+"$SUPERVISORCTL" -c "$SUPERVISOR_CONF" stop stripeark-backend >/dev/null 2>&1 || true
+"$SUPERVISORCTL" -c "$SUPERVISOR_CONF" start stripeark-backend >/dev/null
 bash "$APP_ROOT/bin/healthcheck.sh"
 echo "rolled back to $TARGET_DIR"

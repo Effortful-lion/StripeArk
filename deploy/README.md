@@ -20,7 +20,7 @@
    cd /opt/stripeark && git clone -b deploy git@github.com:Effortful-lion/StripeArk.git src
    bash /opt/stripeark/src/deploy/server/bootstrap.sh
    ```
-   bootstrap 会创建目录、安装脚本到 `/opt/stripeark/bin`、装独立 supervisord 配置、生成 `/etc/stripeark/backend.env` 模板、安装 nginx 站点（监听 8080，不动 80 的 ollama-gateway）。
+   bootstrap 会创建目录、安装脚本到 `/opt/stripeark/bin`、装独立 supervisord 配置、生成 `/etc/stripeark/backend.env` 模板、安装统一 nginx 站点（80 端口：`/` 与 `/api/` 服务 StripeArk，`/v1` 保留原 Ollama 网关鉴权，密钥从原配置迁移，不落仓库）。
 2. 编辑 `/etc/stripeark/backend.env` 填入真实值（AMAP_WEB_SERVICE_KEY、AMAP_SIG_SECRET、LLM_API_KEY、LLM_BASE_URL、LLM_MODEL、JWT_SECRET 等）。可用本机 `backend/.env` 的真实值，只写到服务器，不入库。
 3. 在 fork 仓库 `Settings -> Secrets and variables -> Actions` 配置：
    - `VITE_AMAP_JS_KEY`、`VITE_AMAP_SECURITY_CODE`（前端构建用）
@@ -33,7 +33,7 @@
 - 推送到 `deploy` 分支 → CI 通过 → 自动部署到服务器。
 - 服务器端 deploy.sh 流程：备份 SQLite → 解包新 release → `npm ci --omit=dev` → 原子切换 current → `supervisorctl restart stripeark-backend` → `/api/health` + 首页 200 检查 → 失败自动回滚上一版 → 成功记 `/var/log/stripeark/deployments.log` → 清理旧 release（保留最近 5 个）。
 - 手动回滚：`ssh stripeark@43.134.28.181 'bash /opt/stripeark/bin/rollback.sh'`（可指定 sha）。
-- 访问：`http://43.134.28.181:8080/`（当前无域名、无 HTTPS）。
+- 访问：`http://43.134.28.181/`（当前无域名、无 HTTPS；模型网关仍在 `http://43.134.28.181/v1`）。
 
 ## 注意
 - 正式上线前把 workflow 的 deploy 触发分支从 `deploy` 切到 `main`，并迁移到上游仓库配置同样 Secrets。

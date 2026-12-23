@@ -97,7 +97,8 @@ restart_backend() {
   fi
   "$SUPERVISORCTL" -c "$SUPERVISOR_CONF" reread >/dev/null 2>&1 || true
   "$SUPERVISORCTL" -c "$SUPERVISOR_CONF" update >/dev/null 2>&1 || true
-  "$SUPERVISORCTL" -c "$SUPERVISOR_CONF" restart stripeark-backend >/dev/null
+  "$SUPERVISORCTL" -c "$SUPERVISOR_CONF" stop stripeark-backend >/dev/null 2>&1 || true
+  "$SUPERVISORCTL" -c "$SUPERVISOR_CONF" start stripeark-backend >/dev/null
 }
 
 # 4) 重启后端（有 1~3 秒重启窗口，非零中断蓝绿）

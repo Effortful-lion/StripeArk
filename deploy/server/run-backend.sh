@@ -3,17 +3,11 @@
 set -euo pipefail
 
 ENV_FILE="${STRIPEARK_ENV_FILE:-/etc/stripeark/backend.env}"
-if [ -f "$ENV_FILE" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$ENV_FILE"
-  set +a
-fi
-
-export HOST="${HOST:-127.0.0.1}"
-export PORT="${PORT:-8000}"
-export TRUST_PROXY="${TRUST_PROXY:-1}"
-
 APP_ROOT="${STRIPEARK_APP_ROOT:-/opt/stripeark}"
+
 cd "$APP_ROOT/current/backend"
+if [ -f "$ENV_FILE" ]; then
+  # 使用 Node 原生 --env-file 解析 env，避免 shell source 对特殊字符的二次解释
+  exec /usr/local/bin/node --env-file="$ENV_FILE" src/index.ts
+fi
 exec /usr/local/bin/node src/index.ts

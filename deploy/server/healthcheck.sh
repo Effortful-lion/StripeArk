@@ -3,7 +3,7 @@
 set -uo pipefail
 
 BACKEND_URL="${1:-http://127.0.0.1:8000/api/health}"
-FRONTEND_URL="${2:-http://127.0.0.1:8080/}"
+FRONTEND_URL="${2:-http://127.0.0.1/}"
 TIMEOUT="${STRIPEARK_HEALTH_TIMEOUT:-30}"
 
 deadline=$((SECONDS + TIMEOUT))

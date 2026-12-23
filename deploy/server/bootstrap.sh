@@ -28,15 +28,33 @@ else
   log "/etc/stripeark/backend.env 已存在，保持不变"
 fi
 
-sudo install -m 644 "$DEPLOY_SRC/nginx/stripeark.conf" /etc/nginx/sites-available/stripeark
-sudo ln -sfn /etc/nginx/sites-available/stripeark /etc/nginx/sites-enabled/stripeark
+# 统一入口：保留 80 端口 Ollama /v1 网关（原 Bearer 鉴权迁移），/ 与 /api 服务 StripeArk
+GW_CONF=/etc/nginx/conf.d/ollama-gateway.conf
+KEY_HEADER=""
+if [ -f "$GW_CONF" ]; then
+  KEY_HEADER="$(sudo grep -oE '"Bearer [^"]*"' "$GW_CONF" | head -1 || true)"
+  if [ -n "$KEY_HEADER" ]; then
+    sudo cp -a "$GW_CONF" /etc/stripeark/ollama-gateway.conf.bak
+  fi
+fi
+if [ -z "$KEY_HEADER" ]; then
+  echo "ERROR: 无法从 $GW_CONF 读取 Ollama Bearer 鉴权头，放弃覆盖" >&2
+  exit 1
+fi
+TMP_CONF="$(mktemp)"
+trap 'rm -f "$TMP_CONF"' EXIT
+sed "s|__OLLAMA_AUTH_HEADER__|${KEY_HEADER}|" "$DEPLOY_SRC/nginx/stripeark.conf" > "$TMP_CONF"
+sudo install -m 644 "$TMP_CONF" "$GW_CONF"
+rm -f "$TMP_CONF"
+# 停用旧 8080 站点（若存在）
+sudo rm -f /etc/nginx/sites-enabled/stripeark /etc/nginx/sites-available/stripeark
 sudo nginx -t
 if pgrep -x nginx >/dev/null 2>&1; then
   sudo nginx -s reload
 else
   sudo nginx
 fi
-log "nginx site installed (listen 8080), ollama-gateway untouched"
+log "nginx unified site installed on :80 (StripeArk / + /api, Ollama /v1 preserved)"
 
 if [ ! -S "$APP_ROOT/run/supervisor.sock" ]; then
   /usr/bin/supervisord -c "$APP_ROOT/supervisor/supervisord.conf"
