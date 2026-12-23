@@ -17,15 +17,32 @@ import {
   getCityWeather,
 } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
-import { getAuthToken, listCloudTrips, saveCloudTrip } from '@/services/auth';
+import {
+  deleteCloudTrip,
+  getAuthToken,
+  listCloudTrips,
+  saveCloudTrip,
+} from '@/services/auth';
 import { recalculateBudget } from '@/utils/budget';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
 import { recomputeFrontendStopTimes } from '@/utils/stamina';
 
-const STORAGE_KEY = 'trip_planner_v1_state';
-const SAVED_PLANS_KEY = 'trip_planner_saved_plans_v1';
+const LEGACY_GLOBAL_STATE_KEY = 'trip_planner_v1_state';
+const LEGACY_GLOBAL_SAVED_KEY = 'trip_planner_saved_plans_v1';
+
+const GUEST_SESSION_PLAN_KEY = 'trip_planner_guest_trial_plan_v2';
+const GUEST_TRIAL_USED_KEY = 'trip_planner_guest_trial_used_v2';
+
 const MAX_UNDO_STEPS = 5;
 const MAX_SAVED_PLANS = 20;
+
+function userStateKey(userId: string): string {
+  return `trip_planner_v2_state_u_${userId}`;
+}
+
+function userSavedKey(userId: string): string {
+  return `trip_planner_v2_saved_u_${userId}`;
+}
 
 export interface SavedPlanEntry {
   /** 与 plan.plan_id 一致的主键 */
@@ -105,107 +122,139 @@ function makeDefaultPlanTitle(plan: TripPlan): string {
   return `${plan.city} · ${plan.travel_days}日路线`;
 }
 
-/** 边界 #17：localStorage 结构校验，坏缓存安全丢弃防白屏 */
-function loadPersistedPlan(): TripPlan | null {
+/** 清理早期版本遗留的无用户归属全局 localStorage 键，杜绝跨账号串数据 */
+function purgeLegacyGlobalStorage(): void {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_GLOBAL_STATE_KEY);
+    window.localStorage.removeItem(LEGACY_GLOBAL_SAVED_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function loadGuestSessionPlan(): TripPlan | null {
+  try {
+    const raw = window.sessionStorage.getItem(GUEST_SESSION_PLAN_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (isValidPlanObject(parsed)) {
-      return parsed;
-    }
-    window.localStorage.removeItem(STORAGE_KEY);
+    if (isValidPlanObject(parsed)) return parsed;
+    window.sessionStorage.removeItem(GUEST_SESSION_PLAN_KEY);
   } catch {
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+    // ignore
   }
   return null;
 }
 
-function loadPersistedSavedPlans(activePlan: TripPlan | null): SavedPlanEntry[] {
-  let entries: SavedPlanEntry[] = [];
-  try {
-    const raw = window.localStorage.getItem(SAVED_PLANS_KEY);
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        entries = parsed
-          .filter(
-            (item): item is SavedPlanEntry =>
-              Boolean(
-                item &&
-                  typeof item.id === 'string' &&
-                  typeof item.title === 'string' &&
-                  isValidPlanObject(item.plan)
-              )
-          )
-          .slice(0, MAX_SAVED_PLANS);
-      }
-    }
-  } catch {
-    entries = [];
-  }
-
-  // 自动迁移兼容：若当前浏览器已有正在查看的行程但尚未归档入历史列表，自动补入首条
-  if (activePlan && !entries.some((e) => e.id === activePlan.plan_id)) {
-    const migrated: SavedPlanEntry = {
-      id: activePlan.plan_id,
-      title: makeDefaultPlanTitle(activePlan),
-      savedAt: activePlan.updated_at || new Date().toISOString(),
-      plan: clonePlan(activePlan),
-    };
-    entries = [migrated, ...entries].slice(0, MAX_SAVED_PLANS);
-    persistSavedPlansList(entries);
-  }
-
-  return entries;
-}
-
-function persistPlan(plan: TripPlan | null): void {
+function saveGuestSessionPlan(plan: TripPlan | null): void {
   try {
     if (!plan) {
-      window.localStorage.removeItem(STORAGE_KEY);
+      window.sessionStorage.removeItem(GUEST_SESSION_PLAN_KEY);
     } else {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(plan));
+      window.sessionStorage.setItem(GUEST_SESSION_PLAN_KEY, JSON.stringify(plan));
+      window.sessionStorage.setItem(GUEST_TRIAL_USED_KEY, '1');
     }
   } catch {
-    // 忽略无痕模式或 QuotaExceededError
+    // ignore
   }
 }
 
-function persistSavedPlansList(list: SavedPlanEntry[]): void {
+function loadGuestTrialUsedFlag(): boolean {
+  try {
+    return window.sessionStorage.getItem(GUEST_TRIAL_USED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function loadUserScopedPlan(userId: string): TripPlan | null {
+  try {
+    const raw = window.localStorage.getItem(userStateKey(userId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (isValidPlanObject(parsed)) return parsed;
+    window.localStorage.removeItem(userStateKey(userId));
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function persistUserScopedPlan(userId: string, plan: TripPlan | null): void {
+  try {
+    if (!plan) {
+      window.localStorage.removeItem(userStateKey(userId));
+    } else {
+      window.localStorage.setItem(userStateKey(userId), JSON.stringify(plan));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function loadUserScopedSavedPlans(userId: string): SavedPlanEntry[] {
+  try {
+    const raw = window.localStorage.getItem(userSavedKey(userId));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter(
+          (item): item is SavedPlanEntry =>
+            Boolean(
+              item &&
+                typeof item.id === 'string' &&
+                typeof item.title === 'string' &&
+                isValidPlanObject(item.plan)
+            )
+        )
+        .slice(0, MAX_SAVED_PLANS);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function persistUserScopedSavedPlans(userId: string, list: SavedPlanEntry[]): void {
   let trimmed = list.slice(0, MAX_SAVED_PLANS);
   while (trimmed.length > 0) {
     try {
-      window.localStorage.setItem(SAVED_PLANS_KEY, JSON.stringify(trimmed));
+      window.localStorage.setItem(userSavedKey(userId), JSON.stringify(trimmed));
       return;
     } catch {
       trimmed = trimmed.slice(0, trimmed.length - 1);
     }
   }
   try {
-    window.localStorage.removeItem(SAVED_PLANS_KEY);
+    window.localStorage.removeItem(userSavedKey(userId));
   } catch {
     // ignore
   }
 }
 
 /**
- * 将当前激活行程实时归档/更新至历史列表（保留用户自定义的方案标题，按最近修改排最前）
+ * 按当前身份严格隔离归档：
+ * - 未登录游客（ownerUserId === null）：仅更新当前标签页 sessionStorage 临时预览，绝不写入 savedPlans 历史列表或 localStorage；
+ * - 已登录用户（ownerUserId !== null）：严格写入该 userId 专属的本地桶与历史列表。
  */
-function upsertPlanIntoList(
+function persistAndArchiveForOwner(
   plan: TripPlan,
   currentList: SavedPlanEntry[],
-  overrideTitle?: string
+  ownerUserId: string | null,
+  overrideTitle?: string,
+  syncToCloud = true
 ): SavedPlanEntry[] {
+  if (!ownerUserId) {
+    saveGuestSessionPlan(plan);
+    return [];
+  }
+
   const existing = currentList.find((e) => e.id === plan.plan_id);
   const nowIso = plan.updated_at || new Date().toISOString();
+  const title = overrideTitle?.trim() || existing?.title || makeDefaultPlanTitle(plan);
   const entry: SavedPlanEntry = {
     id: plan.plan_id,
-    title: overrideTitle?.trim() || existing?.title || makeDefaultPlanTitle(plan),
+    title,
     savedAt: nowIso,
     plan: clonePlan(plan),
     favorite: existing?.favorite,
@@ -215,8 +264,12 @@ function upsertPlanIntoList(
     ...currentList.filter((e) => e.id !== plan.plan_id),
   ].slice(0, MAX_SAVED_PLANS);
 
-  persistPlan(plan);
-  persistSavedPlansList(nextList);
+  persistUserScopedPlan(ownerUserId, plan);
+  persistUserScopedSavedPlans(ownerUserId, nextList);
+
+  if (syncToCloud && getAuthToken()) {
+    void saveCloudTrip({ plan, title }).catch(() => {});
+  }
   return nextList;
 }
 
@@ -226,6 +279,13 @@ export interface InspectingPoiTarget {
 }
 
 export interface TripStoreState {
+  /** 当前工作区归属的登录用户 ID；未登录游客为 null */
+  activeOwnerUserId: string | null;
+  /** 当前展示的 tripPlan 是否为未登录游客免费试用的那 1 份临时行程 */
+  isGuestTrialPlan: boolean;
+  /** 当前会话游客是否已消耗过免费 1 次额度 */
+  guestTrialUsed: boolean;
+
   tripPlan: TripPlan | null;
   savedPlans: SavedPlanEntry[];
   isSavedDrawerOpen: boolean;
@@ -242,6 +302,7 @@ export interface TripStoreState {
   isGeneratingPlan: boolean;
   generatingStageLabel: string;
   planError: null | string;
+  planErrorCode: null | string;
 
   recalculatingDays: Record<number, boolean>;
   routeErrors: Record<number, string>;
@@ -264,6 +325,11 @@ export interface TripStoreState {
   setSelectedStopId: (stopId: string | null) => void;
   setHoveredStopId: (stopId: string | null) => void;
   setInspectingPoi: (target: InspectingPoiTarget | null) => void;
+
+  /** 登录/注册成功或刷新恢复登录态后：切入该 userId 独立隔离空间（若刚有游客试用单则自动认领归档） */
+  activateUserWorkspace: (userId: string) => Promise<void>;
+  /** 退出登录或凭证失效时：彻底清空当前账号内存状态，回到干净游客态 */
+  clearWorkspaceOnLogout: () => void;
 
   switchToSavedPlan: (planId: string) => void;
   importSharedPlan: (plan: TripPlan) => void;
@@ -303,15 +369,21 @@ export interface TripStoreState {
   refreshWeather: () => Promise<void>;
 }
 
-const initialPlan = loadPersistedPlan();
-const initialSavedPlans = loadPersistedSavedPlans(initialPlan);
+purgeLegacyGlobalStorage();
+const hasBootAuthToken = Boolean(getAuthToken());
+const initialGuestPlan = hasBootAuthToken ? null : loadGuestSessionPlan();
+const initialGuestUsed = loadGuestTrialUsedFlag() || Boolean(initialGuestPlan);
 
 export const useTripStore = create<TripStoreState>((set, get) => ({
-  tripPlan: initialPlan,
-  savedPlans: initialSavedPlans,
+  activeOwnerUserId: null,
+  isGuestTrialPlan: Boolean(initialGuestPlan),
+  guestTrialUsed: initialGuestUsed,
+
+  tripPlan: initialGuestPlan,
+  savedPlans: [],
   isSavedDrawerOpen: false,
 
-  activeDayIndex: initialPlan?.days[0]?.day_index ?? 'all',
+  activeDayIndex: initialGuestPlan?.days[0]?.day_index ?? 'all',
   selectedStopId: null,
   hoveredStopId: null,
   inspectingPoi: null,
@@ -323,6 +395,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   isGeneratingPlan: false,
   generatingStageLabel: '',
   planError: null,
+  planErrorCode: null,
 
   recalculatingDays: {},
   routeErrors: {},
@@ -330,12 +403,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   toastNotice: null,
 
   undoStack: [],
-  isFormModalOpen: !initialPlan,
+  isFormModalOpen: !hasBootAuthToken && !initialGuestPlan,
   formPrefill: null,
   addingPoiForDayIndex: null,
 
   setToastNotice: (msg) => set({ toastNotice: msg }),
-  setFormModalOpen: (open) => set({ isFormModalOpen: open, planError: null }),
+  setFormModalOpen: (open) =>
+    set({ isFormModalOpen: open, planError: null, planErrorCode: null }),
 
   reusePlanAsForm: (planId) => {
     const entry = get().savedPlans.find((e) => e.id === planId);
@@ -350,20 +424,153 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       accommodation: p.days[0]?.hotel?.type ?? '舒适型酒店',
       preferences: [],
       free_text_input: p.overall_suggestions?.slice(0, 200) || undefined,
+      pace: p.days[0]?.pace ?? 'balanced',
     };
-    set({ formPrefill: prefill, isFormModalOpen: true, planError: null });
+    set({
+      formPrefill: prefill,
+      isFormModalOpen: true,
+      planError: null,
+      planErrorCode: null,
+    });
   },
   setSavedDrawerOpen: (open) => set({ isSavedDrawerOpen: open }),
 
+  activateUserWorkspace: async (userId) => {
+    if (!userId) return;
+    abortAllInFlightDayRoutes();
+
+    const prevState = get();
+    // 仅当切换前确实是未登录游客态且屏幕上有一份刚试用的路线时，才自动认领到新登录账号；严禁跨两个已登录账号搬运数据
+    const unclaimedGuestPlan =
+      prevState.activeOwnerUserId === null &&
+      prevState.isGuestTrialPlan &&
+      prevState.tripPlan
+        ? clonePlan(prevState.tripPlan)
+        : null;
+
+    let userSaved = loadUserScopedSavedPlans(userId);
+    const userLocalActive = loadUserScopedPlan(userId);
+
+    if (getAuthToken()) {
+      try {
+        const cloudRecords = await listCloudTrips();
+        // 以云端该 userId 名下的真实记录合并该用户自己的本地桶（保留本地收藏标记）
+        const favMap = new Map(userSaved.map((e) => [e.id, e.favorite]));
+        const cloudEntries: SavedPlanEntry[] = cloudRecords
+          .filter((r) => isValidPlanObject(r.plan))
+          .map((r) => ({
+            id: r.plan.plan_id,
+            title: r.title || makeDefaultPlanTitle(r.plan),
+            savedAt: r.updated_at || r.plan.updated_at || new Date().toISOString(),
+            plan: clonePlan(r.plan),
+            favorite: favMap.get(r.plan.plan_id),
+          }));
+
+        const cloudIds = new Set(cloudEntries.map((c) => c.id));
+        const localOnly = userSaved.filter((e) => !cloudIds.has(e.id));
+        userSaved = [...cloudEntries, ...localOnly].slice(0, MAX_SAVED_PLANS);
+        persistUserScopedSavedPlans(userId, userSaved);
+      } catch {
+        // 网络抖动时降级使用该 userId 自己隔离桶中的缓存
+      }
+    }
+
+    if (unclaimedGuestPlan) {
+      saveGuestSessionPlan(null);
+      const mergedWithClaim = persistAndArchiveForOwner(
+        unclaimedGuestPlan,
+        userSaved,
+        userId,
+        undefined,
+        true
+      );
+      set({
+        activeOwnerUserId: userId,
+        isGuestTrialPlan: false,
+        tripPlan: unclaimedGuestPlan,
+        savedPlans: mergedWithClaim,
+        activeDayIndex: 'all',
+        selectedStopId: null,
+        hoveredStopId: null,
+        inspectingPoi: null,
+        undoStack: [],
+        recalculatingDays: {},
+        routeErrors: {},
+        isFormModalOpen: false,
+        toastNotice: `已登录，刚才试用的「${unclaimedGuestPlan.city}」路线已自动保存到你的账号`,
+      });
+      return;
+    }
+
+    const activePlan =
+      userLocalActive && userSaved.some((e) => e.id === userLocalActive.plan_id)
+        ? userLocalActive
+        : userSaved[0]
+          ? clonePlan(userSaved[0].plan)
+          : null;
+
+    persistUserScopedPlan(userId, activePlan);
+    set({
+      activeOwnerUserId: userId,
+      isGuestTrialPlan: false,
+      tripPlan: activePlan,
+      savedPlans: userSaved,
+      activeDayIndex: activePlan ? 'all' : 'all',
+      selectedStopId: null,
+      hoveredStopId: null,
+      inspectingPoi: null,
+      undoStack: [],
+      recalculatingDays: {},
+      routeErrors: {},
+      isSavedDrawerOpen: false,
+      isFormModalOpen: !activePlan,
+    });
+  },
+
+  clearWorkspaceOnLogout: () => {
+    if (planAbortController) {
+      planAbortController.abort();
+      planAbortController = null;
+    }
+    abortAllInFlightDayRoutes();
+    saveGuestSessionPlan(null);
+
+    set({
+      activeOwnerUserId: null,
+      isGuestTrialPlan: false,
+      tripPlan: null,
+      savedPlans: [],
+      isSavedDrawerOpen: false,
+      activeDayIndex: 'all',
+      selectedStopId: null,
+      hoveredStopId: null,
+      inspectingPoi: null,
+      isGeneratingPlan: false,
+      generatingStageLabel: '',
+      planError: null,
+      planErrorCode: null,
+      recalculatingDays: {},
+      routeErrors: {},
+      undoStack: [],
+      formPrefill: null,
+      addingPoiForDayIndex: null,
+      isFormModalOpen: false,
+    });
+  },
+
   importSharedPlan: (plan) => {
-    const nextList = upsertPlanIntoList(plan, get().savedPlans);
+    const ownerId = get().activeOwnerUserId;
+    if (!ownerId) {
+      set({
+        toastNotice: '请先登录或注册账号，即可将好友分享的行程永久保存到你的行程库',
+      });
+      return;
+    }
+    const nextList = persistAndArchiveForOwner(plan, get().savedPlans, ownerId);
     set({
       savedPlans: nextList,
       toastNotice: `已保存「${plan.city} · ${plan.travel_days}日路线」到我的行程`,
     });
-    if (getAuthToken()) {
-      void saveCloudTrip({ plan }).catch(() => {});
-    }
   },
   setAddingPoiForDayIndex: (dayIndex) => set({ addingPoiForDayIndex: dayIndex }),
   setActiveDayIndex: (dayIndex) => set({ activeDayIndex: dayIndex }),
@@ -372,11 +579,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   setInspectingPoi: (target) => set({ inspectingPoi: target }),
 
   switchToSavedPlan: (planId) => {
+    const ownerId = get().activeOwnerUserId;
+    if (!ownerId) return;
     const entry = get().savedPlans.find((e) => e.id === planId);
     if (!entry) return;
     abortAllInFlightDayRoutes();
     const loaded = clonePlan(entry.plan);
-    persistPlan(loaded);
+    persistUserScopedPlan(ownerId, loaded);
     set({
       tripPlan: loaded,
       activeDayIndex: 'all',
@@ -394,6 +603,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
   duplicateSavedPlan: (targetPlanId) => {
     const state = get();
+    const ownerId = state.activeOwnerUserId;
+    if (!ownerId) return;
     const sourceId = targetPlanId ?? state.tripPlan?.plan_id;
     const sourceEntry = sourceId
       ? state.savedPlans.find((e) => e.id === sourceId)
@@ -410,7 +621,12 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     };
     const baseTitle = sourceEntry?.title || makeDefaultPlanTitle(basePlan);
     const copyTitle = `${baseTitle} (副本)`;
-    const nextSaved = upsertPlanIntoList(copyPlan, state.savedPlans, copyTitle);
+    const nextSaved = persistAndArchiveForOwner(
+      copyPlan,
+      state.savedPlans,
+      ownerId,
+      copyTitle
+    );
 
     set({
       tripPlan: copyPlan,
@@ -425,23 +641,31 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   },
 
   renameSavedPlan: (planId, newTitle) => {
+    const ownerId = get().activeOwnerUserId;
+    if (!ownerId) return;
     const trimmed = newTitle.trim();
     if (!trimmed) return;
+    const target = get().savedPlans.find((e) => e.id === planId);
     const nextList = get().savedPlans.map((e) =>
       e.id === planId ? { ...e, title: trimmed } : e
     );
-    persistSavedPlansList(nextList);
+    persistUserScopedSavedPlans(ownerId, nextList);
+    if (target && getAuthToken()) {
+      void saveCloudTrip({ plan: target.plan, title: trimmed }).catch(() => {});
+    }
     set({ savedPlans: nextList, toastNotice: `方案已重命名为「${trimmed}」` });
   },
 
   toggleFavoriteSavedPlan: (planId) => {
+    const ownerId = get().activeOwnerUserId;
+    if (!ownerId) return;
     const target = get().savedPlans.find((e) => e.id === planId);
     if (!target) return;
     const nextFav = !target.favorite;
     const nextList = get().savedPlans.map((e) =>
       e.id === planId ? { ...e, favorite: nextFav } : e
     );
-    persistSavedPlansList(nextList);
+    persistUserScopedSavedPlans(ownerId, nextList);
     set({
       savedPlans: nextList,
       toastNotice: nextFav ? `已收藏「${target.title}」` : `已取消收藏「${target.title}」`,
@@ -450,14 +674,20 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
   deleteSavedPlan: (planId) => {
     const state = get();
+    const ownerId = state.activeOwnerUserId;
+    if (!ownerId) return;
     const target = state.savedPlans.find((e) => e.id === planId);
     const nextList = state.savedPlans.filter((e) => e.id !== planId);
-    persistSavedPlansList(nextList);
+    persistUserScopedSavedPlans(ownerId, nextList);
+
+    if (getAuthToken()) {
+      void deleteCloudTrip(planId).catch(() => {});
+    }
 
     if (state.tripPlan?.plan_id === planId) {
       abortAllInFlightDayRoutes();
       const fallbackNext = nextList[0] ? clonePlan(nextList[0].plan) : null;
-      persistPlan(fallbackNext);
+      persistUserScopedPlan(ownerId, fallbackNext);
       set({
         savedPlans: nextList,
         tripPlan: fallbackNext,
@@ -490,22 +720,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   },
 
   syncCloudTrips: async () => {
-    if (!getAuthToken()) return;
-    try {
-      const cloud = await listCloudTrips();
-      const cloudPlans = cloud.map((r) => r.plan);
-      const merged = cloudPlans.reduce(
-        (acc, plan) => upsertPlanIntoList(plan, acc),
-        get().savedPlans
-      );
-      set({ savedPlans: merged });
-      // 若本地当前无行程，自动载入云端最新一份
-      if (!get().tripPlan && cloudPlans.length > 0) {
-        set({ tripPlan: cloudPlans[0] });
-      }
-    } catch {
-      // 云端同步失败时保留本地数据，不打断使用
-    }
+    const ownerId = get().activeOwnerUserId;
+    if (!ownerId || !getAuthToken()) return;
+    await get().activateUserWorkspace(ownerId);
   },
 
   generatePlan: async (req) => {
@@ -525,6 +742,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       isGeneratingPlan: true,
       generatingStageLabel: stages[0],
       planError: null,
+      planErrorCode: null,
     });
 
     const stageTimer = window.setInterval(() => {
@@ -539,10 +757,19 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         ...plan,
         budget: recalculateBudget(plan.days),
       };
-      const nextSaved = upsertPlanIntoList(normalized, get().savedPlans);
+      const ownerId = get().activeOwnerUserId;
+      const isGuest = !ownerId;
+      const nextSaved = persistAndArchiveForOwner(
+        normalized,
+        get().savedPlans,
+        ownerId
+      );
+
       set({
         tripPlan: normalized,
         savedPlans: nextSaved,
+        isGuestTrialPlan: isGuest,
+        guestTrialUsed: isGuest ? true : get().guestTrialUsed,
         activeDayIndex: 'all',
         selectedStopId: null,
         undoStack: [],
@@ -550,19 +777,33 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         routeErrors: {},
         isGeneratingPlan: false,
         isFormModalOpen: false,
-        toastNotice: `已生成并自动保存「${normalized.city} · ${normalized.travel_days}日路线」`,
+        toastNotice: isGuest
+          ? `已生成「${normalized.city}」体验路线（游客免费 1 次已使用，登录可永久保存并继续规划）`
+          : `已生成并自动保存「${normalized.city} · ${normalized.travel_days}日路线」`,
       });
-      if (getAuthToken()) {
-        void saveCloudTrip({ plan: normalized }).catch(() => {});
-      }
       return true;
     } catch (err) {
       if (err instanceof ApiRequestError && err.isCancelled) {
-        set({ isGeneratingPlan: false, planError: null });
+        set({ isGeneratingPlan: false, planError: null, planErrorCode: null });
         return false;
       }
       const msg = err instanceof Error ? err.message : '生成行程失败';
-      set({ isGeneratingPlan: false, planError: msg });
+      const code = err instanceof ApiRequestError ? String(err.code) : null;
+      if (code === 'AUTH_REQUIRED' && !get().activeOwnerUserId) {
+        try {
+          window.sessionStorage.setItem(GUEST_TRIAL_USED_KEY, '1');
+        } catch {
+          // ignore
+        }
+        set({
+          isGeneratingPlan: false,
+          guestTrialUsed: true,
+          planError: msg,
+          planErrorCode: code,
+        });
+        return false;
+      }
+      set({ isGeneratingPlan: false, planError: msg, planErrorCode: code });
       return false;
     } finally {
       window.clearInterval(stageTimer);
@@ -582,6 +823,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
   applyAiUpdatedPlan: (newPlan, focusDayIndex) => {
     const prev = get().tripPlan;
+    const ownerId = get().activeOwnerUserId;
     const nextUndo = prev
       ? [clonePlan(prev), ...get().undoStack].slice(0, MAX_UNDO_STEPS)
       : get().undoStack;
@@ -590,7 +832,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       budget: recalculateBudget(newPlan.days),
       updated_at: new Date().toISOString(),
     };
-    const nextSaved = upsertPlanIntoList(normalized, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      normalized,
+      get().savedPlans,
+      ownerId
+    );
     set({
       tripPlan: normalized,
       savedPlans: nextSaved,
@@ -603,7 +849,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   undoLastChange: () => {
     const [latest, ...rest] = get().undoStack;
     if (!latest) return;
-    const nextSaved = upsertPlanIntoList(latest, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      latest,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
     set({
       tripPlan: latest,
       savedPlans: nextSaved,
@@ -626,11 +876,16 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const temp = nextDay.stops[stopIndex];
     nextDay.stops[stopIndex] = nextDay.stops[targetIdx];
     nextDay.stops[targetIdx] = temp;
-    // 站点顺序已变，立即清空旧下标折线避免错连，随后异步重算新路线
     nextDay.route_segments = [];
     nextPlan.updated_at = new Date().toISOString();
 
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
     set({
       tripPlan: nextPlan,
       savedPlans: nextSaved,
@@ -655,7 +910,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
 
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
     set((state) => ({
       tripPlan: nextPlan,
       savedPlans: nextSaved,
@@ -686,6 +947,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       rating: poi.rating,
       image_url: poi.image_url,
       description: poi.category ? `${poi.category} · 手动加入行程` : '手动加入行程站点',
+      open_time: poi.open_time,
     };
 
     nextDay.stops.push(newStop);
@@ -693,7 +955,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
 
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
     set({
       tripPlan: nextPlan,
       savedPlans: nextSaved,
@@ -725,7 +993,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
     set({ tripPlan: nextPlan, savedPlans: nextSaved });
   },
 
@@ -739,9 +1011,14 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextDay.transportation = mode;
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
     set({ tripPlan: nextPlan, savedPlans: nextSaved });
-    // 仅切换交通方式时站点坐标未变：若偶发网络抖动报错，保留上一版有效贴路折线，绝不置空为 []
     void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: true });
   },
 
@@ -758,7 +1035,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     if (nextDay.plan_variant === 'indoor_plan_b') {
       if (!nextDay.primary_stops_snapshot || nextDay.primary_stops_snapshot.length === 0) {
         nextDay.plan_variant = 'primary';
-        const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+        const nextSaved = persistAndArchiveForOwner(
+          nextPlan,
+          get().savedPlans,
+          get().activeOwnerUserId
+        );
         set({ tripPlan: nextPlan, savedPlans: nextSaved });
         return;
       }
@@ -772,7 +1053,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       nextDay.route_segments = [];
       nextPlan.budget = recalculateBudget(nextPlan.days);
       nextPlan.updated_at = new Date().toISOString();
-      const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+      const nextSaved = persistAndArchiveForOwner(
+        nextPlan,
+        get().savedPlans,
+        get().activeOwnerUserId,
+        undefined,
+        false
+      );
       set({
         tripPlan: nextPlan,
         savedPlans: nextSaved,
@@ -783,7 +1070,6 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
       return;
     }
-
     const swappable = nextDay.stops.filter((s) => Boolean(s.alt_indoor_stop));
     if (swappable.length === 0) {
       const allIndoor = nextDay.stops
@@ -827,7 +1113,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextDay.route_segments = [];
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
 
     set({
       tripPlan: nextPlan,
@@ -929,7 +1221,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextDay.route_segments = [];
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
-    const nextSaved = upsertPlanIntoList(nextPlan, get().savedPlans);
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
 
     set({
       tripPlan: nextPlan,
@@ -959,7 +1257,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       const target = cleaned.days.find((d) => d.day_index === dayIndex);
       if (target) target.route_segments = [];
       cleaned.budget = recalculateBudget(cleaned.days);
-      const nextSaved = upsertPlanIntoList(cleaned, get().savedPlans);
+      const nextSaved = persistAndArchiveForOwner(
+        cleaned,
+        get().savedPlans,
+        get().activeOwnerUserId
+      );
       set((state) => {
         const nextErrs = { ...state.routeErrors };
         delete nextErrs[dayIndex];
@@ -1029,7 +1331,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
       updated.budget = recalculateBudget(updated.days);
       updated.updated_at = new Date().toISOString();
-      const nextSaved = upsertPlanIntoList(updated, get().savedPlans);
+      const nextSaved = persistAndArchiveForOwner(
+        updated,
+        get().savedPlans,
+        get().activeOwnerUserId
+      );
       set((state) => ({
         tripPlan: updated,
         savedPlans: nextSaved,
@@ -1057,7 +1363,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         if (targetDay && !keepOldSegments) {
           targetDay.route_segments = [];
         }
-        const nextSaved = upsertPlanIntoList(degraded, get().savedPlans);
+        const nextSaved = persistAndArchiveForOwner(
+          degraded,
+          get().savedPlans,
+          get().activeOwnerUserId
+        );
         set((state) => ({
           tripPlan: degraded,
           savedPlans: nextSaved,
@@ -1092,7 +1402,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         weather_info: forecasts,
         updated_at: new Date().toISOString(),
       };
-      const nextSaved = upsertPlanIntoList(next, get().savedPlans);
+      const nextSaved = persistAndArchiveForOwner(
+        next,
+        get().savedPlans,
+        get().activeOwnerUserId
+      );
       set({
         tripPlan: next,
         savedPlans: nextSaved,

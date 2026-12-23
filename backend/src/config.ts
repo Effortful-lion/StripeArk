@@ -58,9 +58,11 @@ export interface AppConfig {
   authRateLimitPerMin: number;
   /** 地图接口每 IP 每分钟上限 */
   mapRateLimitPerMin: number;
-  /** 每身份每 24 小时 AI 生成行程次数上限 */
+  /** 未登录游客每 IP 免费体验生成行程次数上限（默认 1 次） */
+  guestPlanLimit: number;
+  /** 已登录用户每账号每 24 小时 AI 生成行程次数上限 */
   llmPlanDailyLimit: number;
-  /** 每身份每 24 小时 AI 对话改行程次数上限 */
+  /** 已登录用户每账号每 24 小时 AI 对话改行程次数上限 */
   llmChatDailyLimit: number;
   /** 同时执行的大模型请求上限 */
   llmMaxConcurrency: number;
@@ -98,6 +100,7 @@ export function getConfig(): AppConfig {
     llmRetryBaseDelayMs: envInt('LLM_RETRY_BASE_DELAY_MS', 800, 0, 30_000),
     authRateLimitPerMin: envInt('AUTH_RATE_LIMIT_PER_MIN', 20, 1, 10_000),
     mapRateLimitPerMin: envInt('MAP_RATE_LIMIT_PER_MIN', 180, 1, 100_000),
+    guestPlanLimit: envInt('GUEST_PLAN_LIMIT', 1, 0, 100),
     llmPlanDailyLimit: envInt('LLM_DAILY_PLAN_LIMIT', 20, 1, 10_000),
     llmChatDailyLimit: envInt('LLM_DAILY_CHAT_LIMIT', 100, 1, 100_000),
     llmMaxConcurrency: envInt('LLM_MAX_CONCURRENCY', 4, 1, 1000),

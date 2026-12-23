@@ -7,6 +7,8 @@ import {
   logout as clearToken,
   saveProfile,
 } from '@/services/auth';
+import { clearPrefsMemory } from '@/utils/prefsMemory';
+import { useTripStore } from './tripStore';
 
 interface AuthStoreState {
   user: AuthUser | null;
@@ -37,8 +39,11 @@ export const useAuthStore = create<AuthStoreState>((set) => ({
       const user = await fetchMe();
       const profile = await fetchProfile();
       set({ user, profile, initializing: false });
+      await useTripStore.getState().activateUserWorkspace(user.id);
     } catch {
       clearToken();
+      clearPrefsMemory();
+      useTripStore.getState().clearWorkspaceOnLogout();
       set({ initializing: false, user: null, profile: null });
     }
   },
@@ -48,6 +53,7 @@ export const useAuthStore = create<AuthStoreState>((set) => ({
       const user = await fetchMe();
       const profile = await fetchProfile();
       set({ user, profile, authModalOpen: false });
+      await useTripStore.getState().activateUserWorkspace(user.id);
     } catch {
       set({ authModalOpen: false });
     }
@@ -55,6 +61,8 @@ export const useAuthStore = create<AuthStoreState>((set) => ({
 
   logout: () => {
     clearToken();
+    clearPrefsMemory();
+    useTripStore.getState().clearWorkspaceOnLogout();
     set({ user: null, profile: null });
   },
 

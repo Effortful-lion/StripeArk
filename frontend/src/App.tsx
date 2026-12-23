@@ -18,7 +18,6 @@ export const App: React.FC = () => {
   const toastNotice = useTripStore((s) => s.toastNotice);
   const setToastNotice = useTripStore((s) => s.setToastNotice);
   const currentPlanId = useTripStore((s) => s.tripPlan?.plan_id);
-  const syncCloudTrips = useTripStore((s) => s.syncCloudTrips);
   const prevPlanIdRef = useRef<string | undefined>(currentPlanId);
   const initAuth = useAuthStore((s) => s.initAuth);
   const authModalOpen = useAuthStore((s) => s.authModalOpen);
@@ -27,8 +26,8 @@ export const App: React.FC = () => {
   const [sharePlan, setSharePlan] = useState<TripPlan | null>(null);
 
   useEffect(() => {
-    void initAuth().then(() => syncCloudTrips());
-  }, [initAuth, syncCloudTrips]);
+    void initAuth();
+  }, [initAuth]);
 
   useEffect(() => {
     if (!toastNotice) return;
@@ -101,7 +100,7 @@ export const App: React.FC = () => {
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
-        onSuccess={() => void onAuthSuccess().then(() => syncCloudTrips())}
+        onSuccess={() => void onAuthSuccess()}
       />
 
       {/* 轻量全局操作反馈 Toast */}

@@ -1,11 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, Gauge, Info, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
+import {
+  Calendar,
+  Gauge,
+  Info,
+  Loader2,
+  Lock,
+  MapPin,
+  Sparkles,
+  StopCircle,
+  X,
+} from 'lucide-react';
 import type { TransportMode, TripPace, TripPlanRequest } from '@/types/protocol';
 import { useTripStore } from '@/stores/tripStore';
 import { useAuthStore } from '@/stores/authStore';
 import { UsagePolicyModal } from './UsagePolicyModal';
 import { loadPrefsMemory, savePrefsMemory } from '@/utils/prefsMemory';
-import { ACCOMMODATION_OPTIONS, HOT_CITIES, PREFERENCE_TAGS } from '@/utils/travelOptions';
+import {
+  ACCOMMODATION_OPTIONS,
+  HOT_CITIES,
+  PREFERENCE_TAGS,
+} from '@/utils/travelOptions';
 import {
   addDaysToDate,
   clampTravelDays,
@@ -42,29 +56,43 @@ export const PlanFormModal: React.FC = () => {
   const formPrefill = useTripStore((s) => s.formPrefill);
   const setFormPrefill = useTripStore.setState;
   const tripPlan = useTripStore((s) => s.tripPlan);
+  const guestTrialUsed = useTripStore((s) => s.guestTrialUsed);
   const isGenerating = useTripStore((s) => s.isGeneratingPlan);
   const stageLabel = useTripStore((s) => s.generatingStageLabel);
   const planError = useTripStore((s) => s.planError);
+  const planErrorCode = useTripStore((s) => s.planErrorCode);
   const usagePolicy = useTripStore((s) => s.healthStatus?.usage_policy);
 
   const setFormModalOpen = useTripStore((s) => s.setFormModalOpen);
   const generatePlan = useTripStore((s) => s.generatePlan);
   const cancelPlanGeneration = useTripStore((s) => s.cancelPlanGeneration);
+  const user = useAuthStore((s) => s.user);
   const profile = useAuthStore((s) => s.profile);
+  const setAuthModalOpen = useAuthStore((s) => s.setAuthModalOpen);
   const updateProfile = useAuthStore((s) => s.updateProfile);
 
   const today = getTodayDateStr();
   const initialDays = clampTravelDays(tripPlan?.travel_days || 2);
   const initialStart =
-    tripPlan?.start_date && tripPlan.start_date >= today ? tripPlan.start_date : today;
+    tripPlan?.start_date && tripPlan.start_date >= today
+      ? tripPlan.start_date
+      : today;
   const [city, setCity] = useState(tripPlan?.city || '泉州');
   const [startDate, setStartDate] = useState(initialStart);
   const [travelDays, setTravelDays] = useState(initialDays);
-  const [endDate, setEndDate] = useState(addDaysToDate(initialStart, initialDays - 1));
-  const [transportation, setTransportation] = useState<TransportMode>('driving');
-  const [pace, setPace] = useState<TripPace>(tripPlan?.days[0]?.pace || 'balanced');
+  const [endDate, setEndDate] = useState(
+    addDaysToDate(initialStart, initialDays - 1)
+  );
+  const [transportation, setTransportation] =
+    useState<TransportMode>('driving');
+  const [pace, setPace] = useState<TripPace>(
+    tripPlan?.days[0]?.pace || 'balanced'
+  );
   const [accommodation, setAccommodation] = useState('舒适型酒店');
-  const [preferences, setPreferences] = useState<string[]>(['历史文化', '地道美食']);
+  const [preferences, setPreferences] = useState<string[]>([
+    '历史文化',
+    '地道美食',
+  ]);
   const [freeText, setFreeText] = useState('');
   const [memoryHint, setMemoryHint] = useState('');
   const [usageOpen, setUsageOpen] = useState(false);
@@ -83,34 +111,45 @@ export const PlanFormModal: React.FC = () => {
         setTravelDays(formPrefill.travel_days);
         setEndDate(formPrefill.end_date);
         setTransportation(formPrefill.transportation);
+        if (formPrefill.pace) setPace(formPrefill.pace);
         setAccommodation(formPrefill.accommodation);
-        if (formPrefill.preferences.length > 0) setPreferences(formPrefill.preferences);
+        if (formPrefill.preferences.length > 0) {
+          setPreferences(formPrefill.preferences);
+        }
         setFreeText(formPrefill.free_text_input || '');
         setFormPrefill({ formPrefill: null });
-      } else if (profile) {
-      // 登录后用用户档案预填偏好/住宿/交通方式
+      } else if (user && profile) {
+        // 仅在登录状态下使用当前账号专属的云端档案预填，绝不向游客泄露上一位账号的偏好
         if (profile.accommodation) setAccommodation(profile.accommodation);
         if (profile.transportation) setTransportation(profile.transportation);
-        if (Array.isArray(profile.preferences) && profile.preferences.length > 0) {
+        if (
+          Array.isArray(profile.preferences) &&
+          profile.preferences.length > 0
+        ) {
           setPreferences(profile.preferences);
         }
-        if (Array.isArray(profile.favorite_cities) && profile.favorite_cities.length > 0 && !tripPlan) {
+        if (
+          Array.isArray(profile.favorite_cities) &&
+          profile.favorite_cities.length > 0 &&
+          !tripPlan
+        ) {
           setCity(profile.favorite_cities[0]);
         }
         setMemoryHint('');
-      } else {
-        // C1 偏好自动沉淀（未登录本地记忆）：按上次表单选择预填
+      } else if (user) {
         const mem = loadPrefsMemory();
         if (mem) {
           if (mem.preferences.length > 0) setPreferences(mem.preferences);
           if (mem.accommodation) setAccommodation(mem.accommodation);
           if (mem.transportation) setTransportation(mem.transportation);
-          setMemoryHint('已按你上次的偏好预填，可随时修改');
+          setMemoryHint('已按你的偏好预填，可随时修改');
         }
+      } else {
+        setMemoryHint('');
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
+  }, [isOpen, user]);
 
   if (!isOpen) return null;
 
@@ -146,6 +185,11 @@ export const PlanFormModal: React.FC = () => {
     const cleanCity = targetCity.trim();
     if (!cleanCity || isGenerating) return;
 
+    if (!useAuthStore.getState().user && guestTrialUsed) {
+      setAuthModalOpen(true);
+      return;
+    }
+
     const safeDays = clampTravelDays(travelDays);
     const alignedEnd = addDaysToDate(startDate, safeDays - 1);
 
@@ -162,18 +206,19 @@ export const PlanFormModal: React.FC = () => {
     };
 
     const ok = await generatePlan(payload);
-    if (ok) {
-      // C1 偏好自动沉淀：记住本次选择（未登录也能记住，登录后另存云端档案）
+    if (ok && useAuthStore.getState().user) {
+      // 仅在登录账号下沉淀偏好记忆与云端档案
       savePrefsMemory(payload);
-    }
-    // 登录后把本次表单偏好沉淀到用户档案（不阻塞主流程）
-    if (useAuthStore.getState().user) {
       void updateProfile({
         preferences,
         accommodation,
         transportation,
-        favorite_cities: Array.from(new Set([...profile?.favorite_cities?.slice(0, 4) ?? [], cleanCity])).slice(0, 5),
+        favorite_cities: Array.from(
+          new Set([...(profile?.favorite_cities?.slice(0, 4) ?? []), cleanCity])
+        ).slice(0, 5),
       }).catch(() => {});
+    } else if (!ok && useTripStore.getState().planErrorCode === 'AUTH_REQUIRED') {
+      setAuthModalOpen(true);
     }
   };
 
@@ -189,6 +234,8 @@ export const PlanFormModal: React.FC = () => {
   };
 
   const ambiguousInfo = parseAmbiguousCandidates(planError);
+  const isAuthRequiredErr = planErrorCode === 'AUTH_REQUIRED';
+  const guestLimit = usagePolicy?.guest_plan_limit ?? 1;
   const planLimit = usagePolicy?.llm_daily_plan_limit ?? 20;
   const retryCount = usagePolicy?.llm_max_retries ?? 1;
   const timeoutLabel = usagePolicy
@@ -223,11 +270,30 @@ export const PlanFormModal: React.FC = () => {
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
-          {memoryHint && (
+          {/* 未登录游客单次体验提示条 */}
+          {!user && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-amber-900">
+              <span className="leading-snug">
+                {guestTrialUsed
+                  ? `游客免费 ${guestLimit} 次查询已用完，请登录或注册后继续规划并保存历史方案`
+                  : `当前未登录：默认可免费体验查询 ${guestLimit} 次，登录后开启专属行程库与每日 ${planLimit} 次额度`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold shrink-0"
+              >
+                登录 / 注册
+              </button>
+            </div>
+          )}
+
+          {user && memoryHint && (
             <div className="rounded-xl bg-violet-50 border border-violet-200 px-3 py-2 text-[11px] text-violet-800">
               {memoryHint}
             </div>
           )}
+
           {/* 目的地输入 + 热门快捷城市 */}
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -320,7 +386,9 @@ export const PlanFormModal: React.FC = () => {
               <select
                 disabled={isGenerating}
                 value={transportation}
-                onChange={(e) => setTransportation(e.target.value as TransportMode)}
+                onChange={(e) =>
+                  setTransportation(e.target.value as TransportMode)
+                }
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
                 <option value="driving">打车 / 自驾（公路实线）</option>
@@ -360,8 +428,8 @@ export const PlanFormModal: React.FC = () => {
                 {pace === 'relaxed'
                   ? '09:30出发 · 每日2景+正餐'
                   : pace === 'intensive'
-                  ? '08:00出发 · 每日4~5景高密打卡'
-                  : '09:00出发 · 每日3景劳逸结合'}
+                    ? '08:00出发 · 每日4~5景高密打卡'
+                    : '09:00出发 · 每日3景劳逸结合'}
               </span>
             </label>
             <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-100 p-1">
@@ -386,7 +454,9 @@ export const PlanFormModal: React.FC = () => {
                     }`}
                   >
                     <div className="text-xs font-bold">{item.title}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">{item.sub}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {item.sub}
+                    </div>
                   </button>
                 );
               })}
@@ -435,7 +505,7 @@ export const PlanFormModal: React.FC = () => {
             />
           </div>
 
-          {/* 同名多地交互消歧选择卡（0.5 秒前置拦截，点击任一省市立即精准生成） */}
+          {/* 同名多地交互消歧选择卡（0.5 秒前置拦截，不扣游客唯一 1 次额度） */}
           {ambiguousInfo && !isGenerating && (
             <div className="rounded-xl bg-amber-50 border border-amber-300 p-3.5 text-xs text-amber-950 space-y-2.5">
               <div className="font-semibold text-amber-900">
@@ -457,27 +527,51 @@ export const PlanFormModal: React.FC = () => {
             </div>
           )}
 
-          {/* 常规错误反馈 */}
+          {/* 游客额度耗尽需登录引导 或 常规错误反馈 */}
           {planError && !ambiguousInfo && (
-            <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700 space-y-2 leading-relaxed">
-              <div>生成失败：{planError}</div>
-              {!isGenerating && (
-                <button
-                  type="button"
-                  onClick={() => void submitWithCity(city)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-700 font-semibold hover:bg-red-100/50"
-                >
-                  重试一次
-                </button>
-              )}
+            <div
+              className={`rounded-xl border p-3 text-xs space-y-2 leading-relaxed ${
+                isAuthRequiredErr
+                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              <div className="flex items-start gap-1.5">
+                {isAuthRequiredErr && (
+                  <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                )}
+                <span>{isAuthRequiredErr ? planError : `生成失败：${planError}`}</span>
+              </div>
+              {!isGenerating &&
+                (isAuthRequiredErr ? (
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+                  >
+                    立即登录 / 注册账号解锁
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void submitWithCity(city)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-700 font-semibold hover:bg-red-100/50"
+                  >
+                    重试一次
+                  </button>
+                ))}
             </div>
           )}
 
-          {/* 额度与超时明文说明（避免被误认为故障） */}
+          {/* 额度与超时明文说明 */}
           <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
             <Info className="w-3 h-3 inline-block mr-1 -mt-0.5 text-slate-400" />
-            <b className="font-semibold text-slate-600">AI 规划额度：</b>每身份每 24 小时 {planLimit} 次；失败尝试也计 1 次，并发满载被拒不计。单次模型调用超时 {timeoutLabel}
-            {retryCount > 0 ? `，会自动重试最多 ${retryCount} 次` : '，不自动重试'}。
+            <b className="font-semibold text-slate-600">AI 规划额度：</b>
+            {user
+              ? `当前登录账号每 24 小时 ${planLimit} 次`
+              : `未登录游客默认免费 ${guestLimit} 次，登录后每账号每 24 小时 ${planLimit} 次`}
+            ；单次模型调用超时 {timeoutLabel}
+            {retryCount > 0 ? `，自动重试最多 ${retryCount} 次` : ''}。
             <button
               type="button"
               onClick={() => setUsageOpen(true)}
@@ -507,7 +601,7 @@ export const PlanFormModal: React.FC = () => {
             </div>
           ) : (
             <div className="flex items-center justify-end gap-2 pt-1">
-              {tripPlan && (
+              {(tripPlan || (!user && guestTrialUsed)) && (
                 <button
                   type="button"
                   onClick={() => setFormModalOpen(false)}
@@ -516,12 +610,22 @@ export const PlanFormModal: React.FC = () => {
                   取消
                 </button>
               )}
-              <button
-                type="submit"
-                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition"
-              >
-                开始生成路线规划
-              </button>
+              {!user && guestTrialUsed ? (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition"
+                >
+                  登录 / 注册以继续生成
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition"
+                >
+                  {!user ? '免费体验生成（限 1 次）' : '开始生成路线规划'}
+                </button>
+              )}
             </div>
           )}
         </form>

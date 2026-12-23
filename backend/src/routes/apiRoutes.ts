@@ -19,6 +19,7 @@ import {
   calculateMultiPointRoute,
   getAmapPoiDetail,
   getAmapWeather,
+  resolveDestinationContext,
   searchAmapPois,
 } from '../services/amapClient.ts';
 import {
@@ -31,10 +32,10 @@ import {
   authLimiter,
   chatDailyQuota,
   enforceLimit,
+  enforcePlanQuotaOrAuth,
   getClientIp,
   llmConcurrency,
   mapLimiter,
-  planDailyQuota,
   resolveIdentity,
 } from '../utils/rateLimit.ts';
 import {
@@ -89,6 +90,7 @@ export async function dispatchApiRequest(
         llm_max_concurrency: cfg.llmMaxConcurrency,
         auth_rate_limit_per_min: cfg.authRateLimitPerMin,
         map_rate_limit_per_min: cfg.mapRateLimitPerMin,
+        guest_plan_limit: cfg.guestPlanLimit,
       },
     };
     sendApiSuccess(res, data);
@@ -100,14 +102,13 @@ export async function dispatchApiRequest(
     const rawBody = await readJsonBody<unknown>(req);
     const body = parseBody<TripPlanRequest>(tripPlanRequestSchema, rawBody);
     const identity = resolveIdentity(req);
-    // 先占并发名额，再扣当日配额：因并发满载被拒的请求不消耗用户额度
+    // 前置执行目的地行政定级与重名消歧（结果进 SQLite 缓存）：避免游客输重名地点弹选择胶囊时误扣唯一的 1 次免费额度
+    await resolveDestinationContext(body.city.trim(), signal, body.free_text_input);
+
+    // 先占并发名额，再扣配额：因并发满载被拒的请求不消耗用户/游客额度
     const release = llmConcurrency.acquire();
     try {
-      enforceLimit(
-        planDailyQuota,
-        `plan:${identity.key}`,
-        `AI 规划次数已达当前上限（每 24 小时 ${planDailyQuota.limit} 次）`
-      );
+      enforcePlanQuotaOrAuth(identity);
       const plan = await planTripWithAgent(body, signal);
       sendApiSuccess(res, plan, '旅行计划生成成功');
     } finally {
@@ -118,9 +119,16 @@ export async function dispatchApiRequest(
 
   // [3] POST /api/trip/chat
   if (method === 'POST' && pathname === API_ENDPOINTS.TRIP_CHAT) {
+    const identity = resolveIdentity(req);
+    if (!identity.authenticated) {
+      throw new BackendError(
+        'AUTH_REQUIRED',
+        'AI 对话微调与多轮修改为登录用户专属功能，请先登录或注册',
+        401
+      );
+    }
     const rawBody = await readJsonBody<unknown>(req);
     const body = parseBody<TripChatRequest>(tripChatRequestSchema, rawBody);
-    const identity = resolveIdentity(req);
     // 先占并发名额，再扣当日配额：因并发满载被拒的请求不消耗用户额度
     const release = llmConcurrency.acquire();
     try {

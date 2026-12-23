@@ -249,33 +249,33 @@ function sanitizeMealType(raw?: string): MealType | undefined {
   return undefined;
 }
 
-const AGENT_TOOLS: LlmToolSpec[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'search_more_places',
-      description:
-        '在高德地图中补充检索指定关键词或某个已有候选点周边的真实景点、餐厅、博物馆、咖啡馆或酒店，返回可用短 ID (ref_*)。',
-      parameters: {
-        type: 'object',
-        properties: {
-          keywords: {
-            type: 'string',
-            description: '检索关键词，如 "姜母鸭"、"室内博物馆"、"西湖边茶馆"',
-          },
-          around_ref_id: {
-            type: 'string',
-            description: '可选：传入已有候选短 ID（如 ref_2），优先搜该地点 5km 周边顺路点位',
-          },
+const SEARCH_PLACES_TOOL: LlmToolSpec = {
+  type: 'function',
+  function: {
+    name: 'search_more_places',
+    description:
+      '仅在初始候选池缺失用户点名的地点或远郊景区缺少同区县餐饮时调用：在高德地图补充检索关键词或已有候选点周边的真实地点，返回短 ID (ref_*)。最多允许调用 1~2 轮。',
+    parameters: {
+      type: 'object',
+      properties: {
+        keywords: {
+          type: 'string',
+          description: '检索关键词，如 "姜母鸭"、"室内博物馆"、"西湖边茶馆"',
         },
-        required: ['keywords'],
+        around_ref_id: {
+          type: 'string',
+          description: '可选：传入已有候选短 ID（如 ref_2），优先搜该地点 5km 周边顺路点位',
+        },
       },
+      required: ['keywords'],
     },
   },
-  {
-    type: 'function',
-    function: {
-      name: 'submit_trip_plan',
+};
+
+const SUBMIT_TRIP_PLAN_TOOL: LlmToolSpec = {
+  type: 'function',
+  function: {
+    name: 'submit_trip_plan',
       description:
         '提交最终编排或修改后的完整多日旅行计划。所有站点与酒店必须引用已注册的短 ID (ref_* 或 keep_*)，严禁编造坐标。',
       parameters: {
@@ -329,9 +329,12 @@ const AGENT_TOOLS: LlmToolSpec[] = [
         },
         required: ['days'],
       },
-    },
   },
-];
+};
+
+const AGENT_TOOLS: LlmToolSpec[] = [SEARCH_PLACES_TOOL, SUBMIT_TRIP_PLAN_TOOL];
+const MAX_SEARCH_ROUNDS = 2;
+const MAX_SEARCHES_PER_ROUND = 3;
 
 async function resolveCandidateWithRescue(
   draft: { ref_id?: string; name?: string },
@@ -752,11 +755,19 @@ async function runAgentLoop(params: {
   const { messages, searchCityScope, registry, requireSubmission, signal } = params;
   let submission: DraftPlanSubmission | null = null;
   let lastContent = '';
+  let hadSearchToolCall = false;
 
-  for (let round = 0; round < 5; round++) {
+  // 前 MAX_SEARCH_ROUNDS (2) 轮允许按需补充检索；第 3 轮起物理摘除搜点工具并强制调用 submit_trip_plan 收敛交卷
+  for (let round = 0; round < 4; round++) {
+    const forceSubmitNow =
+      round >= MAX_SEARCH_ROUNDS && (requireSubmission || hadSearchToolCall);
+
     const completion = await callChatCompletion({
       messages,
-      tools: AGENT_TOOLS,
+      tools: forceSubmitNow ? [SUBMIT_TRIP_PLAN_TOOL] : AGENT_TOOLS,
+      toolChoice: forceSubmitNow
+        ? { type: 'function', function: { name: 'submit_trip_plan' } }
+        : 'auto',
       temperature: 0.3,
       signal,
     });
@@ -768,7 +779,7 @@ async function runAgentLoop(params: {
       if (extracted && Array.isArray(extracted.days)) {
         submission = extracted;
       }
-      if (submission || !requireSubmission || round >= 2) {
+      if (submission || !requireSubmission || round >= 3) {
         break;
       }
       messages.push({
@@ -778,7 +789,7 @@ async function runAgentLoop(params: {
       messages.push({
         role: 'user',
         content:
-          '请立即调用 submit_trip_plan 工具（或输出包含 days 数组的 JSON），所有站点必须引用候选表中的 ref_id。',
+          '请立即调用 submit_trip_plan 工具提交完整行程结构，所有站点必须引用候选表中的 ref_id。',
       });
       continue;
     }
@@ -789,6 +800,9 @@ async function runAgentLoop(params: {
       tool_calls: completion.toolCalls,
     });
 
+    let searchExecInRound = 0;
+    const isLastAllowedSearchRound = round >= MAX_SEARCH_ROUNDS - 1;
+
     for (const call of completion.toolCalls) {
       let args: Record<string, unknown> = {};
       try {
@@ -798,6 +812,18 @@ async function runAgentLoop(params: {
       }
 
       if (call.function.name === 'search_more_places') {
+        hadSearchToolCall = true;
+        searchExecInRound += 1;
+        if (forceSubmitNow || searchExecInRound > MAX_SEARCHES_PER_ROUND) {
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content:
+              '单轮补充检索次数已达上限，当前候选池已充足，请直接从现有 ref_* 候选中挑选并立即调用 submit_trip_plan 提交行程。',
+          });
+          continue;
+        }
+
         const kw = String(args.keywords || '').trim() || '热门景点';
         const aroundRef = args.around_ref_id ? String(args.around_ref_id) : undefined;
         const aroundPoi = registry.getByRef(aroundRef);
@@ -810,13 +836,16 @@ async function runAgentLoop(params: {
           signal
         );
         const newRefs = found.map((p) => registry.register(p));
+        const closingHint = isLastAllowedSearchRound
+          ? '\n\n【系统收敛提示】补充检索轮次已满，下一轮请务必直接调用 submit_trip_plan 提交完整行程。'
+          : '';
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
           content:
-            newRefs.length > 0
+            (newRefs.length > 0
               ? `检索「${kw}」新增可用候选：\n${registry.formatCatalogLines(newRefs)}`
-              : `未检索到「${kw}」的更多高德结果，请从已有候选中挑选或换个关键词。`,
+              : `未检索到「${kw}」的更多高德结果，请从已有候选中挑选。`) + closingHint,
         });
       } else if (call.function.name === 'submit_trip_plan') {
         submission = args as unknown as DraftPlanSubmission;
@@ -829,7 +858,7 @@ async function runAgentLoop(params: {
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
-          content: '未知工具名，请使用 search_more_places 或 submit_trip_plan。',
+          content: '未知工具名，请立即调用 submit_trip_plan 提交行程。',
         });
       }
     }
@@ -930,10 +959,10 @@ export async function planTripWithAgent(
 
   const systemPrompt = `你是资深国内旅行路线规划师。你必须基于高德地图真实候选点库为用户规划顺路、节奏匹配、吃玩结合的多日行程。
 硬性规则：
-1. 只能引用候选列表中的短 ID（如 ref_1, ref_2）；若用户的额外要求提到了候选表里没有的具体地点/美食，请先调用 search_more_places 检索拿到真实 ref_* 后再排入行程。
+1. 只能引用候选列表中的短 ID（如 ref_1, ref_2）。初始候选列表已提供 40+ 个真实景点、美食与酒店，【若现有候选已够排满行程，请第 1 轮直接调用 submit_trip_plan 提交，不要重复搜索已有景点】；仅当用户额外要求点名了缺失地点，或排入的远郊大景区完全没有同区县餐饮时，才调用 search_more_places（最多允许 2 轮补充检索，单轮不超过 3 次）。
 2. 节奏与密度硬约束：${describePacePromptRule(pace)}。将景点 kind="attraction" 与午餐/晚餐/小吃 kind="meal" 按真实时间轴穿插编排，利用方位近似值把同一片区的点排在同一天，杜绝跨城折返跑。
 3. 营业时间窗与闭馆规避：留意候选表中的开放时段与公立博物馆“周一闭馆”规律（出行日逢周一避开闭馆公立馆；17:00~17:30 闭馆的场馆务必排在上午或午后首站，全天开放的古街/江滩/夜景排在傍晚）。
-4. 严禁跨区县百公里折返就餐：候选地址前缀已标明所属区县（如“宝塔区·...”、“周至县·...”），所有餐饮站点必须与相邻景点位于同一区县或顺路 5km 圈内；若安排远郊县级大景区，须调用 search_more_places 传 around_ref_id 搜索该景区周边顺路餐饮，或回主城区再就餐。
+4. 严禁跨区县百公里折返就餐：候选地址前缀已标明所属区县（如“鲤城区·...”、“周至县·...”），所有餐饮站点须与相邻景点位于同一区县或顺路片区内。
 5. 费用准则：开放式步行街、商业街、城市广场、免费公园或免费公立博物馆的门票（kind="attraction" 的 cost）必须填 0。
 6. 编排完成后必须调用 submit_trip_plan 工具提交完整 ${travelDays} 天计划（day_index 从 1 到 ${travelDays}）。`;
 

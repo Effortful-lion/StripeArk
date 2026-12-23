@@ -92,11 +92,22 @@ export async function requestApi<T>(
     controller.abort();
   }, timeoutMs);
 
+  let bearerHeader: Record<string, string> = {};
+  try {
+    const savedToken = window.localStorage.getItem('trip_planner_auth_token');
+    if (savedToken && !options.headers?.Authorization) {
+      bearerHeader = { Authorization: `Bearer ${savedToken}` };
+    }
+  } catch {
+    // ignore storage access errors
+  }
+
   try {
     const response = await fetch(buildUrl(path, query), {
       method,
       headers: {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...bearerHeader,
         ...(options.headers ?? {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -136,9 +147,11 @@ export async function requestApi<T>(
           parsed.error_code ??
           (isAmapRateLimited
             ? 'AMAP_RATE_LIMIT'
-            : response.status === 429
-              ? 'RATE_LIMITED'
-              : 'INTERNAL_ERROR'),
+            : response.status === 401
+              ? 'AUTH_REQUIRED'
+              : response.status === 429
+                ? 'RATE_LIMITED'
+                : 'INTERNAL_ERROR'),
         status: response.status,
       });
     }

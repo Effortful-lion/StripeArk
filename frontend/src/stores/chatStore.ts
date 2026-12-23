@@ -109,6 +109,13 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     const trimmed = content.trim();
     if (!trimmed || get().isSending) return;
 
+    const authState = useAuthStore.getState();
+    if (!authState.user) {
+      set({ chatError: 'AI 对话微调为登录用户专属功能，请先登录或注册解锁' });
+      authState.setAuthModalOpen(true);
+      return;
+    }
+
     const tripState = useTripStore.getState();
     if (!tripState.tripPlan) {
       set({ chatError: '请先生成一份初始行程，再进行对话微调' });
@@ -176,6 +183,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       if (err instanceof ApiRequestError && err.isCancelled) {
         set({ isSending: false });
         return;
+      }
+      if (err instanceof ApiRequestError && err.code === 'AUTH_REQUIRED') {
+        useAuthStore.getState().setAuthModalOpen(true);
       }
       const msg = err instanceof Error ? err.message : '对话请求失败';
       set({ isSending: false, chatError: msg });

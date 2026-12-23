@@ -40,6 +40,7 @@ export const API_ENDPOINTS = {
 export type ApiErrorCode =
   | 'INVALID_PARAMS'
   | 'AMBIGUOUS_DESTINATION'
+  | 'AUTH_REQUIRED'
   | 'MISSING_CONFIG'
   | 'AMAP_AUTH_FAILED'
   | 'AMAP_RATE_LIMIT'
@@ -247,6 +248,8 @@ export interface UsagePolicy {
   llm_max_concurrency: number;
   auth_rate_limit_per_min: number;
   map_rate_limit_per_min: number;
+  /** 未登录游客免费体验生成行程次数上限（默认 1 次） */
+  guest_plan_limit?: number;
 }
 
 export interface HealthData {

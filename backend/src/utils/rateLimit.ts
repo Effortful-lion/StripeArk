@@ -133,21 +133,64 @@ export function getClientIp(req: IncomingMessage): string {
 }
 
 /**
- * 模型接口的计费/配额身份：带了有效登录凭证按用户维度，否则按 IP 维度。
- * 这样登录用户不会因多人共用出口 IP 被误伤，未登录用户仍受匿名配额保护。
+ * 模型接口的计费/配额身份：带了有效登录凭证按用户维度（user:<userId>），否则按匿名游客 IP 维度（ip:<ip>）。
  */
-export function resolveIdentity(req: IncomingMessage): { key: string; authenticated: boolean } {
+export function resolveIdentity(req: IncomingMessage): {
+  key: string;
+  authenticated: boolean;
+  userId?: string;
+} {
   const header = req.headers.authorization;
   const match = typeof header === 'string' ? /^Bearer\s+(.+)$/i.exec(header.trim()) : null;
   if (match) {
     try {
       const userId = verifyJwt(match[1]);
-      return { key: `user:${userId}`, authenticated: true };
-    } catch {
-      // 凭证无效按匿名处理；受保护接口自己会先要求登录
+      return { key: `user:${userId}`, authenticated: true, userId };
+    } catch (err) {
+      if (err instanceof BackendError && err.code === 'MISSING_CONFIG') {
+        throw err;
+      }
+      // 凭证过期或无效时按未登录处理
     }
   }
   return { key: `ip:${getClientIp(req)}`, authenticated: false };
+}
+
+/**
+ * 校验路线规划额度：
+ * - 未登录游客：仅允许免费试用 `guestMaxAllowed` 次（默认 1 次），超出立即返回 401 AUTH_REQUIRED 引导注册登录；
+ * - 已登录用户：按独立 userId 享受每 24 小时 `userLimiter.limit` 次（默认 20 次）配额，多账号互不干扰。
+ */
+export function enforcePlanQuotaOrAuth(
+  identity: { key: string; authenticated: boolean },
+  guestLimiter: FixedWindowLimiter = guestPlanQuota,
+  userLimiter: FixedWindowLimiter = planDailyQuota,
+  guestMaxAllowed: number = getConfig().guestPlanLimit
+): void {
+  if (!identity.authenticated) {
+    if (guestMaxAllowed <= 0) {
+      throw new BackendError(
+        'AUTH_REQUIRED',
+        '请先登录或注册账号后再生成旅行路线',
+        401
+      );
+    }
+    const res = guestLimiter.consume(`guest_plan:${identity.key}`);
+    if (!res.allowed) {
+      throw new BackendError(
+        'AUTH_REQUIRED',
+        `未登录游客默认仅支持免费查询 ${guestMaxAllowed} 次路线，请登录或注册后解锁专属行程库与每日 ${userLimiter.limit} 次规划额度`,
+        401
+      );
+    }
+    return;
+  }
+
+  enforceLimit(
+    userLimiter,
+    `plan:${identity.key}`,
+    `AI 规划次数已达当前上限（每 24 小时 ${userLimiter.limit} 次）`
+  );
 }
 
 const cfg = getConfig();
@@ -159,6 +202,10 @@ export const authLimiter = new FixedWindowLimiter({
 export const mapLimiter = new FixedWindowLimiter({
   limit: cfg.mapRateLimitPerMin,
   windowMs: 60_000,
+});
+export const guestPlanQuota = new FixedWindowLimiter({
+  limit: Math.max(1, cfg.guestPlanLimit),
+  windowMs: 24 * 3600_000,
 });
 export const planDailyQuota = new FixedWindowLimiter({
   limit: cfg.llmPlanDailyLimit,

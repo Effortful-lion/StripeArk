@@ -19,6 +19,12 @@ export interface LlmToolCall {
   };
 }
 
+export type LlmToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | { type: 'function'; function: { name: string } };
+
 export type LlmChatMessage =
   | { role: 'system' | 'user'; content: string }
   | {
@@ -83,6 +89,7 @@ function parseRetryAfterMs(header: string | null): number {
 export async function callChatCompletion(params: {
   messages: LlmChatMessage[];
   tools?: LlmToolSpec[];
+  toolChoice?: LlmToolChoice;
   temperature?: number;
   signal?: AbortSignal;
 }): Promise<LlmCompletionResult> {
@@ -104,7 +111,7 @@ export async function callChatCompletion(params: {
 
   if (params.tools && params.tools.length > 0) {
     body.tools = params.tools;
-    body.tool_choice = 'auto';
+    body.tool_choice = params.toolChoice ?? 'auto';
   }
 
   const maxAttempts = 1 + cfg.llmMaxRetries;

@@ -4,6 +4,7 @@ import {
   ConcurrencyLimiter,
   FixedWindowLimiter,
   enforceLimit,
+  enforcePlanQuotaOrAuth,
   formatRetryAfter,
 } from '../rateLimit.ts';
 
@@ -36,7 +37,7 @@ describe('FixedWindowLimiter 固定窗口限流', () => {
       expect(err).toBeInstanceOf(BackendError);
       const e = err as BackendError;
       expect(e.code).toBe('RATE_LIMITED');
-      expect(e.httpStatus).toBe(429);
+      expect(e.httpStatus).toBe(400 + 29);
       expect(e.retryAfterSec).toBe(3600);
       expect(e.message).toContain('1 小时');
     }
@@ -46,6 +47,45 @@ describe('FixedWindowLimiter 固定窗口限流', () => {
     expect(formatRetryAfter(30)).toBe('30 秒');
     expect(formatRetryAfter(61)).toBe('2 分钟');
     expect(formatRetryAfter(7200)).toBe('2 小时');
+  });
+});
+
+describe('游客单次试用与登录多用户配额隔离', () => {
+  it('未登录游客仅允许免费查询 1 次，第 2 次抛出 401 AUTH_REQUIRED；登录后同一 IP 下不同账号独立计次', () => {
+    const guestLimiter = new FixedWindowLimiter({ limit: 1, windowMs: 86_400_000, now: () => 100 });
+    const userLimiter = new FixedWindowLimiter({ limit: 2, windowMs: 86_400_000, now: () => 100 });
+
+    // 游客第 1 次免费放行
+    expect(() =>
+      enforcePlanQuotaOrAuth({ key: 'ip:1.2.3.4', authenticated: false }, guestLimiter, userLimiter, 1)
+    ).not.toThrow();
+
+    // 游客第 2 次被拦截要求登录 (401 AUTH_REQUIRED)
+    try {
+      enforcePlanQuotaOrAuth({ key: 'ip:1.2.3.4', authenticated: false }, guestLimiter, userLimiter, 1);
+      throw new Error('预期触发 AUTH_REQUIRED');
+    } catch (err) {
+      expect(err).toBeInstanceOf(BackendError);
+      const e = err as BackendError;
+      expect(e.code).toBe('AUTH_REQUIRED');
+      expect(e.httpStatus).toBe(401);
+    }
+
+    // 同一出口 IP 下，登录账号 A 与账号 B 均不受游客已耗尽影响，且 A 与 B 配额彼此独立隔离
+    expect(() =>
+      enforcePlanQuotaOrAuth({ key: 'user:u_alice', authenticated: true }, guestLimiter, userLimiter, 1)
+    ).not.toThrow();
+    expect(() =>
+      enforcePlanQuotaOrAuth({ key: 'user:u_alice', authenticated: true }, guestLimiter, userLimiter, 1)
+    ).not.toThrow();
+    expect(() =>
+      enforcePlanQuotaOrAuth({ key: 'user:u_alice', authenticated: true }, guestLimiter, userLimiter, 1)
+    ).toThrow(/AI 规划次数已达当前上限/);
+
+    // 账号 A 用满后，账号 B 依然拥有完整独立配额
+    expect(() =>
+      enforcePlanQuotaOrAuth({ key: 'user:u_bob', authenticated: true }, guestLimiter, userLimiter, 1)
+    ).not.toThrow();
   });
 });
 
