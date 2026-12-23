@@ -142,7 +142,10 @@ function estimateDayTransportCost(day: DayPlan): number {
   return approxSum;
 }
 
-export function computeAuthoritativeBudget(days: DayPlan[]): Budget {
+export function computeAuthoritativeBudget(
+  days: DayPlan[],
+  intercityCost = 0
+): Budget {
   let totalAttractions = 0;
   let totalMeals = 0;
   let totalHotels = 0;
@@ -165,11 +168,21 @@ export function computeAuthoritativeBudget(days: DayPlan[]): Budget {
     estimatedTransport += estimateDayTransportCost(day);
   }
 
+  const safeIntercity = Number.isFinite(intercityCost)
+    ? Math.max(0, Math.round(intercityCost))
+    : 0;
+
   return {
     total_attractions: totalAttractions,
     total_hotels: totalHotels,
     total_meals: totalMeals,
     total_transportation: estimatedTransport,
-    total: totalAttractions + totalHotels + totalMeals + estimatedTransport,
+    ...(safeIntercity > 0 ? { total_intercity: safeIntercity } : {}),
+    total:
+      totalAttractions +
+      totalHotels +
+      totalMeals +
+      estimatedTransport +
+      safeIntercity,
   };
 }

@@ -2,6 +2,7 @@ import {
   API_ENDPOINTS,
   SHARE_API_ENDPOINTS,
   STREAM_API_ENDPOINTS,
+  TRAIN_API_ENDPOINTS,
   type HealthData,
   type POIDetail,
   type POIItem,
@@ -9,6 +10,8 @@ import {
   type RouteCalcData,
   type RouteCalcRequest,
   type ShareCreateData,
+  type TrainSearchData,
+  type TrainSearchQuery,
   type TripChatData,
   type TripChatRequest,
   type TripPlan,
@@ -178,5 +181,24 @@ export async function getShortShare(
     method: 'GET',
     signal,
     timeoutMs: 12_000,
+  });
+}
+
+/** [T1] GET /api/map/trains —— 跨城高铁/火车车次、分席别票价与落地市内接驳检索 */
+export async function searchTrains(
+  query: TrainSearchQuery,
+  signal?: AbortSignal
+): Promise<TrainSearchData> {
+  return requestApi<TrainSearchData>(TRAIN_API_ENDPOINTS.SEARCH, {
+    method: 'GET',
+    query: {
+      origin: query.origin,
+      destination: query.destination,
+      date: query.date,
+      dest_anchor: query.dest_anchor,
+    },
+    signal,
+    timeoutMs: 35_000,
+    retryOnRateLimit: true,
   });
 }

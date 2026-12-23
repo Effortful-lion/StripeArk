@@ -159,7 +159,14 @@ class ConcurrencyGate {
   }
 }
 
-const amapGate = new ConcurrencyGate(2, 360);
+const amapGate = new ConcurrencyGate(3, 345);
+
+export interface AmapRestCallOptions {
+  /** 单次 HTTP 请求硬超时（毫秒），防止死连接长期霸占限流并发槽位 */
+  timeoutMs?: number;
+  /** 网络闪断重试次数（多日批量算路传 0 快速降级，交互单次请求默认 1） */
+  maxNetworkRetries?: number;
+}
 
 function signAmapParams(
   params: Record<string, string>,
@@ -175,11 +182,12 @@ function signAmapParams(
     .digest('hex');
 }
 
-async function callAmapRest<T extends Record<string, unknown>>(
+export async function callAmapRest<T extends Record<string, unknown>>(
   endpoint: string,
   rawParams: Record<string, string | number | undefined>,
   signal?: AbortSignal,
-  attempt = 0
+  attempt = 0,
+  callOpts?: AmapRestCallOptions
 ): Promise<T> {
   const cfg = getConfig();
   if (!isAmapReady(cfg)) {
@@ -188,6 +196,12 @@ async function callAmapRest<T extends Record<string, unknown>>(
       '后端尚未配置 AMAP_WEB_SERVICE_KEY，请在 backend/.env 中填入高德“Web服务”类型 Key',
       503
     );
+  }
+
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error('This operation was aborted');
   }
 
   const params: Record<string, string> = {
@@ -205,6 +219,8 @@ async function callAmapRest<T extends Record<string, unknown>>(
 
   const qs = new URLSearchParams(params).toString();
   const url = `${AMAP_BASE}${endpoint}?${qs}`;
+  const perCallTimeoutMs = callOpts?.timeoutMs ?? 6_000;
+  const maxNetRetries = callOpts?.maxNetworkRetries ?? 1;
 
   let data: T & {
     status?: string;
@@ -213,10 +229,19 @@ async function callAmapRest<T extends Record<string, unknown>>(
   };
   try {
     data = await amapGate.run(async () => {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error('This operation was aborted');
+      }
+      const perCallSignal = AbortSignal.timeout(perCallTimeoutMs);
+      const combinedSignal = signal
+        ? AbortSignal.any([signal, perCallSignal])
+        : perCallSignal;
       const res = await fetch(url, {
         method: 'GET',
         headers: attempt > 0 ? { Connection: 'close' } : undefined,
-        signal,
+        signal: combinedSignal,
       });
       if (!res.ok) {
         throw new BackendError(
@@ -238,9 +263,9 @@ async function callAmapRest<T extends Record<string, unknown>>(
       attempt,
       error: err instanceof Error ? err.message : String(err),
     });
-    if (!signal?.aborted && attempt < 1) {
-      await new Promise((r) => setTimeout(r, 250));
-      return callAmapRest<T>(endpoint, rawParams, signal, attempt + 1);
+    if (!signal?.aborted && attempt < maxNetRetries) {
+      await new Promise((r) => setTimeout(r, 200));
+      return callAmapRest<T>(endpoint, rawParams, signal, attempt + 1, callOpts);
     }
     throw err;
   }
@@ -1554,9 +1579,17 @@ export async function planSingleLegRoute(
   mode: TransportMode,
   city: string,
   signal?: AbortSignal,
-  internalOpts?: { allowHubRelay?: boolean; destCityOverride?: string }
+  internalOpts?: {
+    allowHubRelay?: boolean;
+    destCityOverride?: string;
+    fastBatch?: boolean;
+  }
 ): Promise<LegResult> {
   const allowHubRelay = internalOpts?.allowHubRelay ?? true;
+  const fastBatch = internalOpts?.fastBatch ?? false;
+  const amapCallOpts: AmapRestCallOptions | undefined = fastBatch
+    ? { timeoutMs: 4_500, maxNetworkRetries: 0 }
+    : { timeoutMs: 6_000, maxNetworkRetries: 1 };
   const straightMeters = haversineMeters(from, to);
 
   if (straightMeters < 25) {
@@ -1579,9 +1612,35 @@ export async function planSingleLegRoute(
 
   const isPublicMode = mode === 'subway' || mode === 'bus' || mode === 'transit';
 
+  // 多日长行程批量合成时：<500m 邻近点（如苏博->拙政园 218m）直接生成街区步行段，省去大量低价值网络请求
+  if (fastBatch && (mode === 'walking' || isPublicMode) && straightMeters < 500) {
+    const walkDist = Math.max(40, Math.round(straightMeters * 1.22));
+    const walkDur = Math.max(60, Math.round(walkDist / 1.25));
+    const mins = Math.max(1, Math.round(walkDur / 60));
+    return {
+      mode: 'walking',
+      distance: walkDist,
+      duration: walkDur,
+      instruction: `沿街步行约 ${mins} 分钟`,
+      steps: [
+        {
+          kind: 'walk',
+          label: `${formatShortWalkLabel(walkDist)}（约 ${mins} 分钟）`,
+          distance: walkDist,
+          duration: walkDur,
+        },
+      ],
+      ...(isPublicMode
+        ? { fallback_reason: '两站相距不足 500 米，步行即可直达' }
+        : {}),
+      path: [from, to],
+    };
+  }
+
   if (mode === 'walking' && straightMeters > 95_000) {
     const drivingFallback = await planSingleLegRoute(from, to, 'driving', city, signal, {
       allowHubRelay: false,
+      fastBatch,
     });
     return {
       ...drivingFallback,
@@ -1592,6 +1651,7 @@ export async function planSingleLegRoute(
   if (isPublicMode && straightMeters < 650) {
     const walkLeg = await planSingleLegRoute(from, to, 'walking', city, signal, {
       allowHubRelay: false,
+      fastBatch,
     });
     return {
       ...walkLeg,
@@ -1624,7 +1684,9 @@ export async function planSingleLegRoute(
       const res = await callAmapRest<{ route?: unknown }>(
         '/direction/walking',
         { origin: originStr, destination: destStr },
-        signal
+        signal,
+        0,
+        amapCallOpts
       );
       const routeObj = cleanObj(res.route);
       const firstPath = cleanObj(cleanArr(routeObj?.paths)[0]);
@@ -1666,9 +1728,11 @@ export async function planSingleLegRoute(
           city: transitCityParam,
           cityd: destTransitCityParam,
           strategy,
-          extensions: 'all',
+          extensions: 'base',
         },
-        signal
+        signal,
+        0,
+        amapCallOpts
       );
 
       let routeObj = cleanObj(res.route);
@@ -1676,8 +1740,8 @@ export async function planSingleLegRoute(
       let origReg: RegeoRegionInfo | null = null;
       let destReg: RegeoRegionInfo | null = null;
 
-      // 第一级空数组求解：若 >= 10km 且首次返回空 transits: []，逆地理编码核查起终点是否跨城市并填入真实 city/cityd 重试
-      if (transits.length === 0 && straightMeters >= 10_000) {
+      // 第一级空数组求解：若 >= 10km 且首次返回空 transits: []，逆地理编码核查起终点是否跨城市并填入真实 city/cityd 重试（长行程批量模式下跳过级联探测）
+      if (!fastBatch && transits.length === 0 && straightMeters >= 10_000) {
         [origReg, destReg] = await Promise.all([
           reverseGeocodeRegion(from, signal),
           reverseGeocodeRegion(to, signal),
@@ -1736,6 +1800,7 @@ export async function planSingleLegRoute(
         if (straightMeters < 3500) {
           const walkLeg = await planSingleLegRoute(from, to, 'walking', city, signal, {
             allowHubRelay: false,
+            fastBatch,
           });
           const out: LegResult = {
             ...walkLeg,
@@ -1749,6 +1814,7 @@ export async function planSingleLegRoute(
         }
         const driveLeg = await planSingleLegRoute(from, to, 'driving', city, signal, {
           allowHubRelay: false,
+          fastBatch,
         });
         const out: LegResult = {
           ...driveLeg,
@@ -1823,6 +1889,7 @@ export async function planSingleLegRoute(
         const maxGapKm = Math.max(3, Math.round(Math.max(startGap, endGap) / 1000));
         const driveLeg = await planSingleLegRoute(from, to, 'driving', city, signal, {
           allowHubRelay: false,
+          fastBatch,
         });
         const out: LegResult = {
           ...driveLeg,
@@ -1873,7 +1940,9 @@ export async function planSingleLegRoute(
       const res = await callAmapRest<{ route?: unknown }>(
         '/direction/driving',
         { origin: originStr, destination: destStr, extensions: 'base' },
-        signal
+        signal,
+        0,
+        amapCallOpts
       );
       const routeObj = cleanObj(res.route);
       const firstPath = cleanObj(cleanArr(routeObj?.paths)[0]);
@@ -1939,7 +2008,7 @@ export async function planSingleLegRoute(
 export async function calculateMultiPointRoute(
   req: RouteCalcRequest,
   signal?: AbortSignal,
-  opts?: { allowHubRelay?: boolean }
+  opts?: { allowHubRelay?: boolean; fastBatch?: boolean }
 ): Promise<RouteCalcData> {
   const validPts = (req.points ?? []).filter(isValidCoord);
   if (validPts.length < 2) {
@@ -1958,8 +2027,8 @@ export async function calculateMultiPointRoute(
         req.mode || 'driving',
         req.city || '',
         signal,
-        opts?.allowHubRelay !== undefined
-          ? { allowHubRelay: opts.allowHubRelay }
+        opts
+          ? { allowHubRelay: opts.allowHubRelay, fastBatch: opts.fastBatch }
           : undefined
       );
       return {

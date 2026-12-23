@@ -8,6 +8,7 @@ import {
   ListTree,
   Plus,
   Sparkles,
+  TrainFront,
   Wallet,
 } from 'lucide-react';
 import { useTripStore } from '@/stores/tripStore';
@@ -98,7 +99,7 @@ export const LeftWorkspace: React.FC = () => {
               { key: 'inspiration', label: '周边灵感' },
               {
                 key: 'budget',
-                label: `费用与预约`,
+                label: `交通与费用`,
                 badge: `¥${tripPlan.budget?.total ?? 0}`,
               },
             ] as const
@@ -200,6 +201,55 @@ export const LeftWorkspace: React.FC = () => {
 
             {/* 行程智能校验提醒（闭馆日 / 雨天改室内等关键操作始终可见） */}
             <TripValidator plan={tripPlan} />
+
+            {/* 跨城高铁 / 火车大交通快捷卡片（显示已选车次落地接驳或一键跳查票价） */}
+            <div className="rounded-2xl bg-white border border-cyan-200/80 px-3.5 py-2.5 shadow-sm flex items-center justify-between gap-2.5 no-print">
+              <div className="flex items-start gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-xl bg-cyan-50 text-cyan-700 flex items-center justify-center shrink-0 mt-0.5">
+                  <TrainFront className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0 text-xs">
+                  {tripPlan.selected_outbound_train ||
+                  tripPlan.selected_return_train ? (
+                    <div className="space-y-0.5">
+                      <div className="font-bold text-slate-900 truncate">
+                        {tripPlan.selected_outbound_train
+                          ? `去程 ${tripPlan.selected_outbound_train.trip}（${tripPlan.selected_outbound_train.departure_time}→${tripPlan.selected_outbound_train.arrival_time} · ${tripPlan.selected_outbound_train.seat_label} ¥${tripPlan.selected_outbound_train.seat_cost}）`
+                          : '去程未绑定'}
+                        {tripPlan.selected_return_train
+                          ? ` ｜ 返程 ${tripPlan.selected_return_train.trip}（¥${tripPlan.selected_return_train.seat_cost}）`
+                          : ''}
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {tripPlan.selected_outbound_train?.arrival_transit_tip ||
+                          `跨城火车票合计 ¥${tripPlan.budget?.total_intercity ?? 0} 已计入总预算`}
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        跨城高铁 / 火车车次与票价
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {tripPlan.origin_city
+                          ? `一键查询 ${tripPlan.origin_city} ⇄ ${tripPlan.city} 真实时刻表、分席别票价与出站地铁接驳`
+                          : `查询前往「${tripPlan.city}」的真实车次、二等/一等/卧铺票价与出站接驳`}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWorkspaceTab('budget')}
+                className="px-2.5 py-1.5 rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-200 text-[11px] font-bold shrink-0 transition"
+              >
+                {tripPlan.selected_outbound_train ||
+                tripPlan.selected_return_train
+                  ? '换车次'
+                  : '查车次票价'}
+              </button>
+            </div>
 
             {/* 吸顶日程胶囊栏（≡ 总览 / 全部细览 / 第1天..第N天 / 待安排 + 快捷加站） */}
             <div className="sticky -top-3 sm:-top-4 z-10 -mx-3 px-3 sm:-mx-4 sm:px-4 py-1.5 bg-slate-50/95 backdrop-blur-sm flex items-center gap-1.5 overflow-x-auto no-scrollbar no-print">

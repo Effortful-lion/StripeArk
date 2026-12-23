@@ -36,6 +36,7 @@ import {
   inferExplorePoiStopDefaults,
   type ExploreCategoryKey,
 } from '@/utils/mapExplore';
+import { TrainSearchPanel } from './TrainSearchPanel';
 
 interface InspirationCategory {
   key: string;
@@ -393,6 +394,17 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
     [plan.days]
   );
 
+  const intercityCost = budget.total_intercity ?? 0;
+  const budgetCells = [
+    { label: '景点门票', val: budget.total_attractions, cls: 'text-blue-700 bg-blue-50/70' },
+    { label: '酒店住宿', val: budget.total_hotels, cls: 'text-indigo-700 bg-indigo-50/70' },
+    { label: '地道餐饮', val: budget.total_meals, cls: 'text-orange-700 bg-orange-50/70' },
+    { label: '市内交通', val: budget.total_transportation, cls: 'text-slate-700 bg-slate-100' },
+    ...(intercityCost > 0
+      ? [{ label: '跨城火车', val: intercityCost, cls: 'text-cyan-700 bg-cyan-50/80' }]
+      : []),
+  ];
+
   return (
     <div className="space-y-3">
       {/* 总预估费用卡 */}
@@ -400,7 +412,9 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
         <div className="flex items-center justify-between">
           <div>
             <div className="text-[11px] text-slate-500">
-              费用为高德参考单人预估（不含往返大交通）
+              {intercityCost > 0
+                ? `费用为高德参考单人预估（已含选定跨城火车票 ¥${intercityCost}）`
+                : '费用为高德参考单人预估（可在下方查询往返高铁/火车票并计入总预算）'}
             </div>
             <div className="text-base font-extrabold text-slate-900 flex items-center gap-1.5 mt-0.5">
               <Wallet className="w-4 h-4 text-emerald-600" />
@@ -412,13 +426,12 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-4 gap-2 text-center">
-          {[
-            { label: '景点门票', val: budget.total_attractions, cls: 'text-blue-700 bg-blue-50/70' },
-            { label: '酒店住宿', val: budget.total_hotels, cls: 'text-indigo-700 bg-indigo-50/70' },
-            { label: '地道餐饮', val: budget.total_meals, cls: 'text-orange-700 bg-orange-50/70' },
-            { label: '市内交通', val: budget.total_transportation, cls: 'text-slate-700 bg-slate-100' },
-          ].map((item) => (
+        <div
+          className={`grid gap-2 text-center ${
+            intercityCost > 0 ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-4'
+          }`}
+        >
+          {budgetCells.map((item) => (
             <div
               key={item.label}
               className={`rounded-xl px-2 py-2 border border-slate-200/60 ${item.cls}`}
@@ -429,6 +442,9 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
           ))}
         </div>
       </section>
+
+      {/* 跨城高铁 / 火车车次与席别票价查询 */}
+      <TrainSearchPanel plan={plan} />
 
       {/* 景点门票与预约提醒清单 */}
       <section className="bg-white border border-slate-200/90 rounded-2xl p-3.5 shadow-sm space-y-2.5">

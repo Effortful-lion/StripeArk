@@ -158,6 +158,7 @@ export const tripPlanRequestSchema = z
     preferences: z.array(z.string().trim().max(40)).max(20).default([]),
     free_text_input: z.string().max(2000, '额外要求最多 2000 字').optional(),
     pace: tripPaceSchema.optional(),
+    origin_city: z.string().trim().max(80, '出发城市名称过长').optional(),
   })
   .superRefine((val, ctx) => {
     if (val.end_date < val.start_date) {

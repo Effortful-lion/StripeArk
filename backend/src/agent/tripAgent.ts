@@ -676,7 +676,36 @@ async function materializeDaysFromSubmission(params: {
       seenPoiInDay.add(poi.poi_id);
       usedPoiAcrossTrip.add(poi.poi_id);
 
-      const kind: StopKind = ds.kind === 'meal' ? 'meal' : 'attraction';
+      const kind: StopKind =
+        ds.kind === 'meal' || ds.kind === 'attraction'
+          ? ds.kind
+          : isMealCategory(poi.category)
+            ? 'meal'
+            : 'attraction';
+      const mealsSoFar = resolvedStops.filter((s) => s.kind === 'meal').length;
+      const isSnackPoi = /(小吃|甜品|咖啡|茶馆|饮品|奶茶|糕点|烘焙)/.test(
+        `${poi.category} ${poi.name}`
+      );
+      const inferredMealType: MealType =
+        sanitizeMealType(ds.meal_type) ??
+        (isSnackPoi && mealsSoFar >= 1
+          ? 'snack'
+          : mealsSoFar === 0
+            ? 'lunch'
+            : mealsSoFar === 1
+              ? 'dinner'
+              : 'snack');
+      const defaultVisitMins =
+        kind === 'meal'
+          ? inferredMealType === 'snack'
+            ? 45
+            : 65
+          : /(博物|森林公园|动物园|植物园|乐园|度假区|古镇|风景区)/.test(
+                `${poi.name} ${poi.category}`
+              )
+            ? 120
+            : 90;
+
       const descText = (ds.description || '').trim();
       const isFreeVenue =
         kind === 'attraction' &&
@@ -685,10 +714,11 @@ async function materializeDaysFromSubmission(params: {
             !/(景区|乐园|海底|游船|剧场|博物)/.test(poi.name)) ||
           ((!poi.cost || poi.cost <= 0) &&
             /(免费公立|免费开放|免门票|免票|免费参观|免费公园)/.test(descText)));
+      const fallbackMealCost = kind === 'meal' ? (inferredMealType === 'snack' ? 28 : 58) : 0;
       const authoritativeRawCost =
         !prevExistingStop && poi.cost !== undefined && poi.cost >= 0
           ? poi.cost
-          : ds.cost ?? poi.cost ?? 0;
+          : ds.cost ?? poi.cost ?? fallbackMealCost;
       const normalizedCost = isFreeVenue
         ? 0
         : Math.max(0, Math.round(Number(authoritativeRawCost) || 0));
@@ -700,7 +730,7 @@ async function materializeDaysFromSubmission(params: {
         id: `d${d}_s${idx + 1}_${poi.poi_id.slice(-4)}`,
         poi_id: poi.poi_id,
         kind,
-        meal_type: kind === 'meal' ? sanitizeMealType(ds.meal_type) ?? 'lunch' : undefined,
+        meal_type: kind === 'meal' ? inferredMealType : undefined,
         name: poi.name,
         address: poi.address,
         location: poi.location,
@@ -710,7 +740,7 @@ async function materializeDaysFromSubmission(params: {
             : defaultSlots[resolvedStops.length] ?? '16:00',
         visit_duration: Math.min(
           480,
-          Math.max(20, Math.round(Number(ds.visit_duration) || (kind === 'meal' ? 60 : 100)))
+          Math.max(20, Math.round(Number(ds.visit_duration) || defaultVisitMins))
         ),
         cost: normalizedCost,
         rating: poi.rating,
@@ -854,13 +884,23 @@ async function materializeDaysFromSubmission(params: {
     });
   }
 
-  // 第二阶段：并发喂入高德 2 并发节流队列计算各脏天道路折线（>=6 天长行程跳过多跳县城中转探测，提速 3 倍）
+  // 第二阶段：并发喂入高德 3 并发节流队列计算各脏天道路折线，并设置阶段总墙钟上限（防止高德网络抖动导致多日算路无限拖长）
   const dirtyTotal = dayShells.filter((s) => s.needsRouteCalc).length;
   let dirtyDone = 0;
   if (dirtyTotal > 0) {
     onStage?.(`🛣️ 正在并发计算 ${dirtyTotal} 天真实道路折线与换乘时间窗...`);
   }
   const allowHubRelay = travelDays <= 5;
+  const fastBatch = !previousDays && travelDays >= 5;
+  const routeStageBudgetMs = !previousDays
+    ? travelDays >= 6
+      ? 42_000
+      : 28_000
+    : 35_000;
+  const routeStageDeadline = AbortSignal.timeout(routeStageBudgetMs);
+  const effectiveRouteSignal = signal
+    ? AbortSignal.any([signal, routeStageDeadline])
+    : routeStageDeadline;
 
   const resultDays: DayPlan[] = await Promise.all(
     dayShells.map(async (shell) => {
@@ -872,8 +912,8 @@ async function materializeDaysFromSubmission(params: {
             mode: shell.mode,
             points: shell.orderedStops.map((s) => s.location),
           },
-          signal,
-          { allowHubRelay }
+          effectiveRouteSignal,
+          { allowHubRelay, fastBatch }
         );
         routeSegments = routeRes.segments;
         dirtyDone += 1;
@@ -1034,24 +1074,48 @@ export function parseCompactPlanSubmission(rawText: string): DraftPlanSubmission
       continue;
     }
 
-    // 2. 日期头：D1|主题|ref_hotel 或 Day 1|主题|ref_hotel 或 第1天|主题|ref_hotel
+    // 2. 日期头：支持多行版 `D1|主题|ref_hotel` 以及极速单行版 `D1|主题|ref_hotel|ref_1:看点,ref_18:特色菜,...`
     const dayMatch = /^(?:D|Day\s*|第)\s*(\d{1,2})\s*(?:天)?\s*\|\s*(.*)$/i.exec(line);
     if (dayMatch) {
       const dayIdx = Number(dayMatch[1]);
       const cols = dayMatch[2].split('|').map((c) => c.trim());
       const theme = cols[0] || `第 ${dayIdx} 天精选行程`;
-      const hotelRefCol = cols.find((c, idx) => idx >= 1 && /^(?:ref|keep)_[0-9a-z_]+$/i.test(c));
+      const hotelColIdx = cols.findIndex(
+        (c, idx) => idx >= 1 && /^(?:ref|keep)_[0-9a-z_]+$/i.test(c)
+      );
+      const hotelRefCol = hotelColIdx >= 1 ? cols[hotelColIdx] : undefined;
       const priceCol = cols
         .slice(1)
+        .filter((_, idx) => idx + 1 !== hotelColIdx)
         .map((c) => Number(c.replace(/[¥￥元]/g, '')))
         .find((n) => Number.isFinite(n) && n >= 60);
+
+      const inlineStops: DraftStopInput[] = [];
+      for (let ci = 1; ci < cols.length; ci++) {
+        if (ci === hotelColIdx) continue;
+        const colStr = cols[ci];
+        if (!/(?:ref|keep)_[0-9a-z_]+/i.test(colStr)) continue;
+        const tokens = colStr
+          .split(/[,，;；、]\s*(?=(?:ref|keep)_[0-9a-z_]+\b)/i)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        for (const tok of tokens) {
+          const m = /^((?:ref|keep)_[0-9a-z_]+)(?:\s*[:：-]\s*(.*))?$/i.exec(tok);
+          if (m) {
+            inlineStops.push({
+              ref_id: m[1],
+              description: (m[2] || '').trim(),
+            });
+          }
+        }
+      }
 
       currentDay = {
         day_index: dayIdx,
         description: theme,
         hotel_ref_id: hotelRefCol,
         hotel_price_per_night: priceCol,
-        stops: [],
+        stops: inlineStops,
       };
       days.push(currentDay);
       continue;
@@ -1408,27 +1472,15 @@ export async function planTripWithAgent(
   if (travelDays >= 5) {
     extraPromises.push(
       searchAmapPois(
-        { keywords: '自然风光 公园 森林公园 观景台', city: searchScope, limit: 20 },
+        { keywords: '自然风光 公园 园林 古镇 观景台', city: searchScope, limit: 20 },
         signal
       ).catch(() => []),
       searchAmapPois(
-        { keywords: '古镇 历史文化街区 纪念馆 艺术区', city: searchScope, limit: 20 },
+        { keywords: '博物院 历史文化街区 遗址 寺庙 美术馆', city: searchScope, limit: 20 },
         signal
       ).catch(() => []),
       searchAmapPois(
-        { keywords: '地道菜馆 火锅 面馆 茶馆 小吃街', city: searchScope, limit: 20 },
-        signal
-      ).catch(() => [])
-    );
-  }
-  if (travelDays >= 9) {
-    extraPromises.push(
-      searchAmapPois(
-        { keywords: '遗址公园 博物院 文化园 寺庙 古塔', city: searchScope, limit: 20 },
-        signal
-      ).catch(() => []),
-      searchAmapPois(
-        { keywords: '特色餐厅 私房菜 烧烤 夜市 甜品', city: searchScope, limit: 20 },
+        { keywords: '地道菜馆 面馆 老字号 茶馆 夜市小吃', city: searchScope, limit: 20 },
         signal
       ).catch(() => [])
     );
@@ -1459,7 +1511,7 @@ export async function planTripWithAgent(
   const currentIndoorCount = registry
     .allEntries()
     .filter(({ poi }) => isIndoorPoi(poi.name, poi.category)).length;
-  if (currentIndoorCount < 4 && registry.allEntries().length > 0) {
+  if (currentIndoorCount < 3 && registry.allEntries().length > 0) {
     const indoorPois = await searchAmapPois(
       { keywords: '博物馆 美术馆 非遗馆 展览馆 老茶馆', city: searchScope, limit: 8 },
       signal
@@ -1492,9 +1544,25 @@ export async function planTripWithAgent(
     .filter(Boolean)
     .join('·');
 
-  const promptCatalogCap = Math.min(92, Math.max(36, travelDays * 5 + 10));
+  const promptCatalogCap = Math.min(76, Math.max(34, travelDays * 4 + 18));
+  const useSingleLineDayFormat = travelDays >= 5;
 
-  const systemPrompt = `你是资深国内旅行路线规划师。请严格从候选点库挑选短 ID（ref_*），用【极速竖线行格式】直接输出顺路、吃玩结合且跨天绝不重复的多日行程（不要输出 JSON、不要输出多余寒暄或代码块围栏）：
+  const systemPrompt = useSingleLineDayFormat
+    ? `你是资深国内旅行路线规划师。请严格从候选点库挑选短 ID（ref_*），用【一天一行极速格式】直接输出顺路、吃玩结合且跨天不重复的多日行程（严禁输出 JSON、代码块围栏或多余解释）：
+
+输出格式（每行一条，竖线 | 分隔，总共仅需 ${travelDays + 4} 行）：
+TIP|📌 预约避坑：<1句话具体预约建议>
+TIP|🚫 闭馆与错峰：<1句话周一闭馆与早到错峰建议>
+TIP|🚇 落地与市内交通：<1句话高铁/机场进城与市内交通建议>
+TIP|🧥 天气与穿衣：<1句话气温穿搭建议>
+D1|<8~14字当日主题>|<酒店ref_id>|<景点ref>:8~12字看点,<餐饮ref>:8~12字必吃,<景点ref>:8~12字看点,<景点ref>:8~12字看点,<餐饮ref>:8~12字必吃
+D2|<8~14字当日主题>|<酒店ref_id>|<景点ref>:8~12字看点,<餐饮ref>:8~12字必吃,...
+...以此类推直到 D${travelDays}
+
+硬性规则：
+1. 只能引用候选表中的 ref_* 短 ID；${describePacePromptRule(pace)}。
+2. 同片区顺路点排在同一天，【不同天之间的景点与餐厅尽量不重复】；博物馆排上午/午后，古街夜景排傍晚。`
+    : `你是资深国内旅行路线规划师。请严格从候选点库挑选短 ID（ref_*），用【极速竖线行格式】直接输出顺路、吃玩结合且跨天绝不重复的多日行程（不要输出 JSON、不要输出多余寒暄或代码块围栏）：
 
 输出行格式规范（每行一条，竖线 | 分隔）：
 TIP|📌 预约避坑：<1句话具体抢票/预约建议>
@@ -1502,8 +1570,8 @@ TIP|🚫 闭馆与错峰：<1句话周一闭馆或早到错峰建议>
 TIP|🚇 落地与市内交通：<1句话机场/高铁进城与市内出行建议>
 TIP|🧥 天气与穿衣：<1句话结合气温的穿搭建议>
 D1|<当日主题8~16字>|<酒店ref_id>
-S|<ref_id>|attraction||<停留分钟>|<门票元>|<15~26字游玩看点>
-S|<ref_id>|meal|<lunch或dinner或snack>|<停留分钟>|<人均元>|<15~24字必点特色菜>
+S|<ref_id>|attraction||<停留分钟>|<门票元>|<15~24字游玩看点>
+S|<ref_id>|meal|<lunch或dinner或snack>|<停留分钟>|<人均元>|<15~22字必点特色菜>
 D2|<当日主题8~16字>|<酒店ref_id>
 ...以此类推直到 D${travelDays}
 
@@ -1518,9 +1586,15 @@ D2|<当日主题8~16字>|<酒店ref_id>
 【高德候选点库】
 ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
 
-请立即按 TIP| / D1|..D${travelDays}| / S| 竖线行格式输出完整 ${travelDays} 天行程：`;
+${
+    useSingleLineDayFormat
+      ? `请立即按 TIP| + D1|..D${travelDays}|（一天一行，共 ${travelDays + 4} 行）输出完整 ${travelDays} 天行程：`
+      : `请立即按 TIP| / D1|..D${travelDays}| / S| 竖线行格式输出完整 ${travelDays} 天行程：`
+  }`;
 
-  const maxOutputTokens = Math.min(3000, Math.max(850, travelDays * 175 + 320));
+  const maxOutputTokens = useSingleLineDayFormat
+    ? Math.min(1350, travelDays * 72 + 260)
+    : Math.min(1400, Math.max(750, travelDays * 200 + 280));
 
   const completion = await callChatCompletion({
     messages: [
@@ -1567,6 +1641,8 @@ ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
     onStage: hooks?.onStage,
   });
 
+  const cleanOriginCity = (req.origin_city || '').trim();
+
   return {
     plan_id: `plan_${Date.now().toString(36)}`,
     city: effectiveCityTitle,
@@ -1580,6 +1656,7 @@ ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
       `- 📌 预约避坑：热门博物院与核心景区建议提前 3~5 天在官方公众号实名预约\n- 🚫 闭馆与错峰：多数公立博物馆周一闭馆，核心地标建议早 09:00 前首批入园\n- 🚇 落地与市内交通：${effectiveCityTitle}核心景点间优先搭乘地铁或打车接驳，早晚高峰预留弹性时间\n- 🧥 天气与穿衣：出行前留意昼夜温差，备好舒适平底步行鞋`,
     budget: computeAuthoritativeBudget(days),
     updated_at: new Date().toISOString(),
+    ...(cleanOriginCity ? { origin_city: cleanOriginCity } : {}),
   };
 }
 
@@ -1731,6 +1808,10 @@ ${focusContext ? `【当前前端焦点】${focusContext}\n` : ''}【用户本�
     onStage: hooks?.onStage,
   });
 
+  const prevIntercityCost =
+    (currentPlan.selected_outbound_train?.seat_cost ?? 0) +
+    (currentPlan.selected_return_train?.seat_cost ?? 0);
+
   const updatedPlan: TripPlan = {
     ...currentPlan,
     start_date: normalizedStart,
@@ -1740,7 +1821,7 @@ ${focusContext ? `【当前前端焦点】${focusContext}\n` : ''}【用户本�
     overall_suggestions:
       (submission.overall_suggestions || '').trim() ||
       currentPlan.overall_suggestions,
-    budget: computeAuthoritativeBudget(updatedDays),
+    budget: computeAuthoritativeBudget(updatedDays, prevIntercityCost),
     updated_at: new Date().toISOString(),
   };
 
