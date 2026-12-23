@@ -219,7 +219,9 @@ export async function callAmapRest<T extends Record<string, unknown>>(
 
   const qs = new URLSearchParams(params).toString();
   const url = `${AMAP_BASE}${endpoint}?${qs}`;
-  const perCallTimeoutMs = callOpts?.timeoutMs ?? 6_000;
+  // 线上实测 /place/text?extensions=all&offset=20 单次耗时可达 7.5~10.5s，
+  // 6s 硬超时会导致 POI 检索双双超时并让整个 SSE 规划失败，故放宽到 15s。
+  const perCallTimeoutMs = callOpts?.timeoutMs ?? 15_000;
   const maxNetRetries = callOpts?.maxNetworkRetries ?? 1;
 
   let data: T & {
@@ -266,6 +268,13 @@ export async function callAmapRest<T extends Record<string, unknown>>(
     if (!signal?.aborted && attempt < maxNetRetries) {
       await new Promise((r) => setTimeout(r, 200));
       return callAmapRest<T>(endpoint, rawParams, signal, attempt + 1, callOpts);
+    }
+    if (!(err instanceof BackendError) && !signal?.aborted) {
+      throw new BackendError(
+        'AMAP_UPSTREAM_ERROR',
+        '高德地图服务请求超时，请稍后重试',
+        502
+      );
     }
     throw err;
   }
@@ -1588,8 +1597,8 @@ export async function planSingleLegRoute(
   const allowHubRelay = internalOpts?.allowHubRelay ?? true;
   const fastBatch = internalOpts?.fastBatch ?? false;
   const amapCallOpts: AmapRestCallOptions | undefined = fastBatch
-    ? { timeoutMs: 4_500, maxNetworkRetries: 0 }
-    : { timeoutMs: 6_000, maxNetworkRetries: 1 };
+    ? { timeoutMs: 10_000, maxNetworkRetries: 1 }
+    : { timeoutMs: 15_000, maxNetworkRetries: 1 };
   const straightMeters = haversineMeters(from, to);
 
   if (straightMeters < 25) {
