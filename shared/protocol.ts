@@ -47,6 +47,8 @@ export type ApiErrorCode =
   | 'AMAP_UPSTREAM_ERROR'
   | 'LLM_UPSTREAM_ERROR'
   | 'LLM_TIMEOUT'
+  | 'LLM_FALLBACK_NOT_CONFIGURED'
+  | 'LLM_FALLBACK_FAILED'
   | 'RATE_LIMITED'
   | 'INTERNAL_ERROR';
 
@@ -247,7 +249,7 @@ export interface SelectedTrainTicket {
 }
 
 /** 顶层完整旅行计划对象 */
-export interface TripPlan {
+export interface TripPlan extends ModelSourceMeta {
   plan_id: string;
   city: string;
   start_date: string;
@@ -320,7 +322,7 @@ export interface TripChatRequest {
   selected_stop_id?: string;
 }
 
-export interface TripChatData {
+export interface TripChatData extends ModelSourceMeta {
   reply: string;
   updated: boolean;
   trip_plan: TripPlan;
@@ -444,6 +446,30 @@ export const USER_API_ENDPOINTS = {
   PROFILE: '/api/user/profile',
   TRIPS: '/api/trips',
 } as const;
+
+// ==================== 扩展协议：模型来源可见性预留（前端协议层）====================
+
+/** 模型来源：local=本地模型，cloud=云端兜底；旧后端缺省字段时前端按 local 处理 */
+export type ModelSource = 'local' | 'cloud';
+
+/**
+ * SSE / done 负载中的模型来源元信息（全部可选，兼容未实现该字段的旧后端）：
+ * - 可挂在 done 事件的 data 内（与 TripPlan / TripChatData 同级字段）；
+ * - 也可通过独立 SSE 事件 `event: model_source` 发送 { model_source, fallback_reason }；
+ * - model_source 缺省时前端一律按 'local'（本地模型）展示。
+ */
+export interface ModelSourceMeta {
+  /** 本次生成实际使用的模型来源 */
+  model_source?: ModelSource;
+  /** 本地模型输出异常并切换云端时记录的原因（非 cloud 时可为空） */
+  fallback_reason?: string | null;
+}
+
+/** SSE 独立 model_source 事件负载 */
+export interface SseModelSourceEvent extends ModelSourceMeta {}
+
+/** SSE done 事件 data（与具体业务负载交叉，保留可选模型来源字段） */
+export type SseDonePayload<T> = T & ModelSourceMeta;
 
 // ==================== 扩展协议：短链分享与 SSE 流式通道 v3 ====================
 

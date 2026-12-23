@@ -4,6 +4,7 @@ import {
   STREAM_API_ENDPOINTS,
   TRAIN_API_ENDPOINTS,
   type HealthData,
+  type ModelSourceMeta,
   type POIDetail,
   type POIItem,
   type POISearchQuery,
@@ -51,6 +52,7 @@ export async function createTripPlanStream(
   opts?: {
     signal?: AbortSignal;
     onStage?: (stage: string) => void;
+    onModelSource?: (meta: ModelSourceMeta) => void;
   }
 ): Promise<TripPlan> {
   return requestSseStream<TripPlan>(STREAM_API_ENDPOINTS.TRIP_PLAN_STREAM, {
@@ -58,6 +60,7 @@ export async function createTripPlanStream(
     signal: opts?.signal,
     timeoutMs: 380_000,
     onStage: opts?.onStage,
+    onModelSource: opts?.onModelSource,
   });
 }
 
@@ -81,6 +84,7 @@ export async function chatTripPlanStream(
     signal?: AbortSignal;
     onStage?: (stage: string) => void;
     onDelta?: (delta: string) => void;
+    onModelSource?: (meta: ModelSourceMeta) => void;
   }
 ): Promise<TripChatData> {
   return requestSseStream<TripChatData>(STREAM_API_ENDPOINTS.TRIP_CHAT_STREAM, {
@@ -89,6 +93,7 @@ export async function chatTripPlanStream(
     timeoutMs: 380_000,
     onStage: opts?.onStage,
     onDelta: opts?.onDelta,
+    onModelSource: opts?.onModelSource,
   });
 }
 

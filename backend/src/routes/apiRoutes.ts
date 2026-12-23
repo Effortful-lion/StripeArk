@@ -176,6 +176,7 @@ export async function dispatchApiRequest(
         sse.sendStage('🚀 已建立实时流式通道，正在准备目的地检索...');
         const plan = await planTripWithAgent(body, signal, {
           onStage: sse.sendStage,
+          onModelSource: sse.sendModelSource,
         });
         sse.sendDone(plan);
       } catch (err) {
@@ -212,6 +213,7 @@ export async function dispatchApiRequest(
         const result = await chatAdjustTripWithAgent(body, signal, {
           onStage: sse.sendStage,
           onTextDelta: sse.sendDelta,
+          onModelSource: sse.sendModelSource,
         });
         sse.sendDone(result);
       } catch (err) {
