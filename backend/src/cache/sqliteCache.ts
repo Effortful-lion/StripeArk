@@ -109,4 +109,6 @@ export function closeCacheDb(): void {
     }
     db = null;
   }
+  initAttempted = false;
+  memoryFallback.clear();
 }
