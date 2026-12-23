@@ -49,13 +49,6 @@ interface InspirationCategory {
 
 const INSPIRATION_TABS: InspirationCategory[] = [
   {
-    key: 'must_visit',
-    label: '必玩高分榜',
-    keywords: '热门景点 风景名胜 必去地标',
-    exploreCat: 'attraction',
-    subtypeKey: 'all',
-  },
-  {
     key: 'local_food',
     label: '地道美食',
     keywords: '老字号 本地特色美食 必吃餐厅',
