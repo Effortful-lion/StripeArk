@@ -27,6 +27,15 @@ export interface HttpRequestOptions {
   headers?: Record<string, string>;
 }
 
+export interface SseStreamOptions {
+  body?: unknown;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  onStage?: (stage: string) => void;
+  onDelta?: (delta: string) => void;
+}
+
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
 
 function buildUrl(
@@ -43,6 +52,18 @@ function buildUrl(
   }
   const qs = params.toString();
   return qs ? `${prefix}?${qs}` : prefix;
+}
+
+function getBearerHeader(customHeaders?: Record<string, string>): Record<string, string> {
+  try {
+    const savedToken = window.localStorage.getItem('trip_planner_auth_token');
+    if (savedToken && !customHeaders?.Authorization) {
+      return { Authorization: `Bearer ${savedToken}` };
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return {};
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -92,15 +113,7 @@ export async function requestApi<T>(
     controller.abort();
   }, timeoutMs);
 
-  let bearerHeader: Record<string, string> = {};
-  try {
-    const savedToken = window.localStorage.getItem('trip_planner_auth_token');
-    if (savedToken && !options.headers?.Authorization) {
-      bearerHeader = { Authorization: `Bearer ${savedToken}` };
-    }
-  } catch {
-    // ignore storage access errors
-  }
+  const bearerHeader = getBearerHeader(options.headers);
 
   try {
     const response = await fetch(buildUrl(path, query), {
@@ -166,6 +179,191 @@ export async function requestApi<T>(
         throw new ApiRequestError(
           `请求超时（${Math.round(timeoutMs / 1000)}秒），请检查后端服务或稍后重试`,
           { code: 'INTERNAL_ERROR' }
+        );
+      }
+      throw new ApiRequestError('已停止当前请求', { isCancelled: true });
+    }
+    const msg = err instanceof Error ? err.message : '网络连接异常，请确认后端服务已启动';
+    throw new ApiRequestError(msg, { code: 'INTERNAL_ERROR' });
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * 发起 POST + Server-Sent Events (SSE) 实时流式请求：
+ * - 开流前若命中参数校验、重名地点消歧（AMBIGUOUS_DESTINATION）、未登录（401）或限流（429），无缝解析 JSON 错误抛出 ApiRequestError；
+ * - 开流后实时消费 `stage`（阶段进度）、`delta`（逐字文本块）、`done`（最终强类型结果）与 `error`（流内异常）。
+ */
+export async function requestSseStream<T>(
+  path: string,
+  options: SseStreamOptions = {}
+): Promise<T> {
+  const {
+    body,
+    signal: externalSignal,
+    timeoutMs = 380_000,
+    onStage,
+    onDelta,
+  } = options;
+
+  if (externalSignal?.aborted) {
+    throw new ApiRequestError('请求已取消', { isCancelled: true });
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const bearerHeader = getBearerHeader(options.headers);
+
+  try {
+    const response = await fetch(buildUrl(path), {
+      method: 'POST',
+      headers: {
+        Accept: 'text/event-stream',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...bearerHeader,
+        ...(options.headers ?? {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    // 非 SSE 响应（例如前置消歧、401 登录拦截、429 限流或降级 JSON 响应）
+    if (!response.ok || !contentType.includes('text/event-stream')) {
+      const rawText = await response.text();
+      let parsed: Partial<ApiResponse<T>> & { detail?: unknown } = {};
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as Partial<ApiResponse<T>> & { detail?: unknown };
+        } catch {
+          throw new ApiRequestError(`服务响应异常 (HTTP ${response.status})`, {
+            status: response.status,
+          });
+        }
+      }
+      if (response.ok && parsed.success !== false && parsed.data !== undefined && parsed.data !== null) {
+        return parsed.data as T;
+      }
+      const detailMsg =
+        typeof parsed.detail === 'string'
+          ? parsed.detail
+          : parsed.message || `请求失败 (HTTP ${response.status})`;
+      throw new ApiRequestError(detailMsg, {
+        code:
+          parsed.error_code ??
+          (response.status === 401
+            ? 'AUTH_REQUIRED'
+            : response.status === 429
+              ? 'RATE_LIMITED'
+              : 'INTERNAL_ERROR'),
+        status: response.status,
+      });
+    }
+
+    if (!response.body) {
+      throw new ApiRequestError('浏览器未获取到流式响应通道', { code: 'INTERNAL_ERROR' });
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let hasDone = false;
+    let donePayload: T | undefined;
+
+    const handleFrame = (rawFrame: string) => {
+      const lines = rawFrame.split('\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+
+      for (const line of lines) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+
+      const joined = dataLines.join('\n');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(joined) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (eventName === 'stage') {
+        if (typeof parsed.stage === 'string' && parsed.stage) {
+          onStage?.(parsed.stage);
+        }
+      } else if (eventName === 'delta') {
+        if (typeof parsed.delta === 'string' && parsed.delta) {
+          onDelta?.(parsed.delta);
+        }
+      } else if (eventName === 'done') {
+        hasDone = true;
+        donePayload = parsed.data as T;
+      } else if (eventName === 'error') {
+        const msg =
+          typeof parsed.message === 'string' && parsed.message
+            ? parsed.message
+            : '流式生成失败，请稍后重试';
+        const code =
+          typeof parsed.error_code === 'string' ? parsed.error_code : 'INTERNAL_ERROR';
+        throw new ApiRequestError(msg, { code });
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx !== -1) {
+        const frame = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        handleFrame(frame);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    }
+
+    buffer += decoder.decode().replace(/\r\n/g, '\n');
+    if (buffer.trim()) {
+      for (const rem of buffer.split('\n\n')) {
+        if (rem.trim()) handleFrame(rem);
+      }
+    }
+
+    if (hasDone && donePayload !== undefined) {
+      return donePayload;
+    }
+
+    throw new ApiRequestError('流式连接在完成前意外断开，请稍后重试', {
+      code: 'INTERNAL_ERROR',
+    });
+  } catch (err) {
+    if (err instanceof ApiRequestError) {
+      throw err;
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      if (timedOut) {
+        throw new ApiRequestError(
+          `请求超时（${Math.round(timeoutMs / 1000)}秒），请检查后端服务或稍后重试`,
+          { code: 'LLM_TIMEOUT' }
         );
       }
       throw new ApiRequestError('已停止当前请求', { isCancelled: true });

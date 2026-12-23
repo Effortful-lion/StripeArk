@@ -1,6 +1,10 @@
 import type { TripPlan } from '@/types/protocol';
+import { createShortShare } from '@/services/api';
 
-/** 行程只读分享：把 TripPlan 压缩编码进 URL hash（#share=...），无需后端/登录即可查看 */
+/** 极简短链分享前缀（如 #s=k9Xm2pQ7，防微信/短信截断，后端 SQLite 快照存储） */
+export const SHARE_SHORT_HASH_PREFIX = '#s=';
+
+/** 离线完整长链前缀（把 TripPlan 压缩编码进 URL hash，无需后端即可查看） */
 export const SHARE_HASH_PREFIX = '#share=';
 
 const TAG_DEFLATE = 'z';
@@ -67,8 +71,34 @@ export async function buildShareUrl(plan: TripPlan): Promise<string> {
   return `${window.location.origin}${window.location.pathname}${SHARE_HASH_PREFIX}${code}`;
 }
 
+export function formatShortShareUrl(
+  code: string,
+  origin = window.location.origin,
+  pathname = window.location.pathname
+): string {
+  return `${origin}${pathname}${SHARE_SHORT_HASH_PREFIX}${code.trim()}`;
+}
+
+export function extractShortShareCode(hash: string): string | null {
+  if (!hash || !hash.startsWith(SHARE_SHORT_HASH_PREFIX)) return null;
+  const code = hash.slice(SHARE_SHORT_HASH_PREFIX.length).trim();
+  return /^[0-9A-Za-z]{4,16}$/.test(code) ? code : null;
+}
+
+export async function buildShortShareUrl(
+  plan: TripPlan,
+  signal?: AbortSignal
+): Promise<{ url: string; code: string }> {
+  const res = await createShortShare(plan, signal);
+  return {
+    code: res.code,
+    url: formatShortShareUrl(res.code),
+  };
+}
+
 export function clearShareHash(): void {
-  if (window.location.hash.startsWith(SHARE_HASH_PREFIX)) {
+  const h = window.location.hash;
+  if (h.startsWith(SHARE_SHORT_HASH_PREFIX) || h.startsWith(SHARE_HASH_PREFIX)) {
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }
 }

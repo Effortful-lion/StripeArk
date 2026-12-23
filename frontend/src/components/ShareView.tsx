@@ -41,9 +41,9 @@ export const ShareView: React.FC<{ plan: TripPlan; onExit: () => void }> = ({ pl
   const budget = plan.budget;
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50">
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-50">
       {/* 只读分享顶栏 */}
-      <header className="h-14 bg-white border-b border-slate-200 px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
+      <header className="h-[52px] sm:h-14 bg-white border-b border-slate-200 px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
             <Compass className="w-4 h-4" />

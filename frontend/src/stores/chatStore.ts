@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { ChatMessage } from '@/types/protocol';
-import { chatTripPlan } from '@/services/api';
+import { chatTripPlanStream } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
 import { useTripStore } from './tripStore';
 import { useAuthStore } from './authStore';
@@ -16,11 +16,13 @@ export interface UiChatMessage extends ChatMessage {
   id: string;
   createdAt: string;
   updatedPlan?: boolean;
+  streaming?: boolean;
 }
 
 export interface ChatStoreState {
   messages: UiChatMessage[];
   isSending: boolean;
+  streamingStage: string;
   chatError: string | null;
 
   sendMessage: (content: string) => Promise<void>;
@@ -29,6 +31,24 @@ export interface ChatStoreState {
 }
 
 let chatAbortController: AbortController | null = null;
+
+function finalizeOrRemoveStreamingMessage(
+  messages: UiChatMessage[],
+  targetId?: string
+): UiChatMessage[] {
+  const out: UiChatMessage[] = [];
+  for (const m of messages) {
+    const isTarget = targetId ? m.id === targetId : Boolean(m.streaming);
+    if (!isTarget) {
+      out.push(m);
+      continue;
+    }
+    if (m.content.trim()) {
+      out.push({ ...m, streaming: false });
+    }
+  }
+  return out;
+}
 
 const TRANSPORT_LABEL: Record<string, string> = {
   driving: '打车/自驾',
@@ -98,11 +118,12 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       id: 'welcome_msg',
       role: 'assistant',
       content:
-        '你好！生成行程后，你可以随时对我说“把第1天下午换成室内博物馆”、“把选中的这站删掉”或“第2天改成全程打车”，我会同步更新路线与预算。',
+        '你好！生成行程后，你可以随时对我说“把第1天下午换成室内博物馆”、“把选中的这站删掉”或“第2天改成全程打车”，我会实时流式回复并同步重绘路线与预算。',
       createdAt: new Date().toISOString(),
     },
   ],
   isSending: false,
+  streamingStage: '',
   chatError: null,
 
   sendMessage: async (content) => {
@@ -122,15 +143,25 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       return;
     }
 
+    const nowIso = new Date().toISOString();
     const userMsg: UiChatMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
       content: trimmed,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+    };
+
+    const assistantMsgId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const streamingPlaceholder: UiChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      createdAt: nowIso,
+      streaming: true,
     };
 
     const historyForApi: ChatMessage[] = get()
-      .messages.filter((m) => m.id !== 'welcome_msg')
+      .messages.filter((m) => m.id !== 'welcome_msg' && !m.streaming && m.content.trim())
       .slice(-10)
       .map(({ role, content: c }) => ({ role, content: c }));
 
@@ -138,8 +169,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     chatAbortController = controller;
 
     set((s) => ({
-      messages: [...s.messages, userMsg],
+      messages: [...s.messages, userMsg, streamingPlaceholder],
       isSending: true,
+      streamingStage: '🧠 AI 正在连接并分析当前行程上下文...',
       chatError: null,
     }));
 
@@ -152,7 +184,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
           ? tripState.activeDayIndex
           : undefined;
 
-      const res = await chatTripPlan(
+      const res = await chatTripPlanStream(
         {
           message: trimmed,
           trip_plan: tripState.tripPlan,
@@ -160,35 +192,63 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
           active_day_index: activeDay,
           selected_stop_id: tripState.selectedStopId ?? undefined,
         },
-        controller.signal
+        {
+          signal: controller.signal,
+          onStage: (stage) => {
+            set({ streamingStage: stage });
+          },
+          onDelta: (delta) => {
+            set((s) => ({
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, content: m.content + delta }
+                  : m
+              ),
+            }));
+          },
+        }
       );
 
       if (res.updated && res.trip_plan) {
         useTripStore.getState().applyAiUpdatedPlan(res.trip_plan, activeDay);
       }
 
-      const assistantMsg: UiChatMessage = {
-        id: `a_${Date.now()}`,
-        role: 'assistant',
-        content: res.reply || (res.updated ? '已为你更新行程与地图路线。' : '已收到。'),
-        createdAt: new Date().toISOString(),
-        updatedPlan: res.updated,
-      };
-
       set((s) => ({
-        messages: [...s.messages, assistantMsg],
+        messages: s.messages.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                content:
+                  res.reply ||
+                  m.content.trim() ||
+                  (res.updated ? '已为你更新行程与地图路线。' : '已收到。'),
+                streaming: false,
+                updatedPlan: res.updated,
+              }
+            : m
+        ),
         isSending: false,
+        streamingStage: '',
       }));
     } catch (err) {
       if (err instanceof ApiRequestError && err.isCancelled) {
-        set({ isSending: false });
+        set((s) => ({
+          messages: finalizeOrRemoveStreamingMessage(s.messages, assistantMsgId),
+          isSending: false,
+          streamingStage: '',
+        }));
         return;
       }
       if (err instanceof ApiRequestError && err.code === 'AUTH_REQUIRED') {
         useAuthStore.getState().setAuthModalOpen(true);
       }
       const msg = err instanceof Error ? err.message : '对话请求失败';
-      set({ isSending: false, chatError: msg });
+      set((s) => ({
+        messages: finalizeOrRemoveStreamingMessage(s.messages, assistantMsgId),
+        isSending: false,
+        streamingStage: '',
+        chatError: msg,
+      }));
     } finally {
       if (chatAbortController === controller) {
         chatAbortController = null;
@@ -201,12 +261,17 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       chatAbortController.abort();
       chatAbortController = null;
     }
-    set({ isSending: false });
+    set((s) => ({
+      messages: finalizeOrRemoveStreamingMessage(s.messages),
+      isSending: false,
+      streamingStage: '',
+    }));
   },
 
   clearChat: () =>
     set({
       chatError: null,
+      streamingStage: '',
       messages: [
         {
           id: 'welcome_msg',

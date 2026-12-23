@@ -47,6 +47,7 @@ export interface AMapMapInstance {
   setPitch?: (pitch: number) => void;
   getPitch?: () => number;
   setZoom?: (zoom: number) => void;
+  resize?: () => void;
   addControl: (control: unknown) => void;
   on: (event: string, handler: () => void) => void;
   destroy: () => void;

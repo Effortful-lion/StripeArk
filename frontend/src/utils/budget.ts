@@ -74,7 +74,13 @@ export function recalculateBudget(days: DayPlan[]): Budget {
       totalHotels += Math.max(0, Math.round(day.hotel.price_per_night));
     }
     for (const stop of day.stops) {
-      const safeCost = Number.isFinite(stop.cost) ? Math.max(0, Math.round(stop.cost)) : 0;
+      const isFreeAttraction =
+        stop.kind !== 'meal' &&
+        /(免费公立|免费开放|免门票|免票|免费参观)/.test(stop.description || '');
+      const safeCost =
+        isFreeAttraction || !Number.isFinite(stop.cost)
+          ? 0
+          : Math.max(0, Math.round(stop.cost));
       if (stop.kind === 'meal') {
         totalMeals += safeCost;
       } else {

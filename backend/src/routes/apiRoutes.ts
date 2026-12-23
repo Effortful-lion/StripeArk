@@ -1,8 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   API_ENDPOINTS,
+  SHARE_API_ENDPOINTS,
+  STREAM_API_ENDPOINTS,
   type HealthData,
   type RouteCalcRequest,
+  type ShareCreateRequest,
   type TripChatRequest,
   type TripPlanRequest,
   USER_API_ENDPOINTS,
@@ -27,6 +30,7 @@ import {
   createRequestAbortSignal,
   readJsonBody,
   sendApiSuccess,
+  startSseStream,
 } from '../utils/httpServer.ts';
 import {
   authLimiter,
@@ -44,14 +48,17 @@ import {
   parseBody,
   profileUpdateSchema,
   routeCalcRequestSchema,
+  shareCreateRequestSchema,
   tripChatRequestSchema,
   tripPlanRequestSchema,
   tripSaveRequestSchema,
 } from '../utils/validation.ts';
 import {
+  createSharedTrip,
   deleteTrip,
   extractBearerToken,
   getProfile,
+  getSharedTrip,
   getTrip,
   getUserById,
   listTrips,
@@ -139,6 +146,69 @@ export async function dispatchApiRequest(
       );
       const result = await chatAdjustTripWithAgent(body, signal);
       sendApiSuccess(res, result);
+    } finally {
+      release();
+    }
+    return;
+  }
+
+  // [2-Stream] POST /api/trip/plan/stream —— SSE 实时阶段流式生成行程
+  if (method === 'POST' && pathname === STREAM_API_ENDPOINTS.TRIP_PLAN_STREAM) {
+    const rawBody = await readJsonBody<unknown>(req);
+    const body = parseBody<TripPlanRequest>(tripPlanRequestSchema, rawBody);
+    const identity = resolveIdentity(req);
+    // 前置消歧（若遇重名地点，开流前直接返回 JSON 错误码 AMBIGUOUS_DESTINATION 供前端弹消歧胶囊，不扣免费额度）
+    await resolveDestinationContext(body.city.trim(), signal, body.free_text_input);
+
+    const release = llmConcurrency.acquire();
+    try {
+      enforcePlanQuotaOrAuth(identity);
+      const sse = startSseStream(res);
+      try {
+        sse.sendStage('🚀 已建立实时流式通道，正在准备目的地检索...');
+        const plan = await planTripWithAgent(body, signal, {
+          onStage: sse.sendStage,
+        });
+        sse.sendDone(plan);
+      } catch (err) {
+        sse.sendError(err);
+      }
+    } finally {
+      release();
+    }
+    return;
+  }
+
+  // [3-Stream] POST /api/trip/chat/stream —— SSE 逐字打字机 + 算路实时阶段流
+  if (method === 'POST' && pathname === STREAM_API_ENDPOINTS.TRIP_CHAT_STREAM) {
+    const identity = resolveIdentity(req);
+    if (!identity.authenticated) {
+      throw new BackendError(
+        'AUTH_REQUIRED',
+        'AI 对话微调与多轮修改为登录用户专属功能，请先登录或注册',
+        401
+      );
+    }
+    const rawBody = await readJsonBody<unknown>(req);
+    const body = parseBody<TripChatRequest>(tripChatRequestSchema, rawBody);
+    const release = llmConcurrency.acquire();
+    try {
+      enforceLimit(
+        chatDailyQuota,
+        `chat:${identity.key}`,
+        `AI 调行程次数已达当前上限（每 24 小时 ${chatDailyQuota.limit} 次）`
+      );
+      const sse = startSseStream(res);
+      try {
+        sse.sendStage('🧠 AI 已连接，正在读取当前行程上下文...');
+        const result = await chatAdjustTripWithAgent(body, signal, {
+          onStage: sse.sendStage,
+          onTextDelta: sse.sendDelta,
+        });
+        sse.sendDone(result);
+      } catch (err) {
+        sse.sendError(err);
+      }
     } finally {
       release();
     }
@@ -275,6 +345,28 @@ export async function dispatchApiRequest(
       sendApiSuccess(res, { deleted: tripId }, '行程已删除');
       return;
     }
+  }
+
+  // ============ 扩展协议：短链分享 v3 ============
+  // [S1] POST /api/shares —— 生成或去重复用 8 位 Base62 分享短码（支持未登录游客与登录用户）
+  if (method === 'POST' && pathname === SHARE_API_ENDPOINTS.CREATE) {
+    const identity = resolveIdentity(req);
+    enforceLimit(mapLimiter, `share:${identity.key}`, '分享短链生成请求过于频繁');
+    const rawBody = await readJsonBody<unknown>(req);
+    const body = parseBody<ShareCreateRequest>(shareCreateRequestSchema, rawBody);
+    const data = createSharedTrip(body.plan, identity.userId ?? null);
+    sendApiSuccess(res, data, '短链已生成');
+    return;
+  }
+
+  // [S2] GET /api/shares/:code —— 免登录读取只读行程快照
+  const SHARE_GET_PREFIX = `${SHARE_API_ENDPOINTS.CREATE}/`;
+  if (method === 'GET' && pathname.startsWith(SHARE_GET_PREFIX)) {
+    const identity = resolveIdentity(req);
+    enforceLimit(mapLimiter, `share_read:${identity.key}`, '分享链接访问过于频繁');
+    const code = decodeURIComponent(pathname.slice(SHARE_GET_PREFIX.length)).trim();
+    sendApiSuccess(res, getSharedTrip(code));
+    return;
   }
 
   throw new BackendError('INVALID_PARAMS', `未定义的 API 路径: ${method} ${pathname}`, 404);

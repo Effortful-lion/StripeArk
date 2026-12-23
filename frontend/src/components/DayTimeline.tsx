@@ -5,15 +5,19 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  Bookmark,
   Clock,
   CloudRain,
   ExternalLink,
   Hotel,
   Info,
   Loader2,
+  MapPin,
+  MoreHorizontal,
   Navigation,
   Plus,
   RefreshCw,
+  Route,
   Sun,
   Trash2,
 } from 'lucide-react';
@@ -51,6 +55,26 @@ const PACE_OPTIONS: Array<{ key: TripPace; label: string; tip: string }> = [
   { key: 'balanced', label: '均衡', tip: '09:00出发 · 恢复标准均衡行程' },
   { key: 'intensive', label: '特种兵', tip: '08:00出发 · 自动顺路插入同片区高分候补点' },
 ];
+
+function getTimePeriodTag(
+  startTime?: string,
+  idx = 0
+): { key: 'morning' | 'afternoon' | 'evening'; label: string } {
+  if (startTime && /^\d{1,2}:\d{2}$/.test(startTime)) {
+    const [h, m] = startTime.split(':').map(Number);
+    const total = h * 60 + m;
+    if (total < 11 * 60 + 30) {
+      return { key: 'morning', label: '🌅 上午行程' };
+    }
+    if (total < 17 * 60 + 30) {
+      return { key: 'afternoon', label: '☀️ 午间与下午' };
+    }
+    return { key: 'evening', label: '🌙 傍晚与夜间' };
+  }
+  if (idx === 0) return { key: 'morning', label: '🌅 上午行程' };
+  if (idx <= 2) return { key: 'afternoon', label: '☀️ 午间与下午' };
+  return { key: 'evening', label: '🌙 傍晚与夜间' };
+}
 
 function getStepBadgeStyle(kind: RouteTransferStep['kind']): {
   icon: string;
@@ -102,11 +126,21 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
   const setAddingPoiForDayIndex = useTripStore((s) => s.setAddingPoiForDayIndex);
   const moveStop = useTripStore((s) => s.moveStop);
   const removeStop = useTripStore((s) => s.removeStop);
+  const moveStopToUnassigned = useTripStore((s) => s.moveStopToUnassigned);
+  const optimizeDayRouteOrder = useTripStore((s) => s.optimizeDayRouteOrder);
   const updateStopMeta = useTripStore((s) => s.updateStopMeta);
   const changeDayTransportMode = useTripStore((s) => s.changeDayTransportMode);
   const toggleDayPlanB = useTripStore((s) => s.toggleDayPlanB);
   const changeDayPace = useTripStore((s) => s.changeDayPace);
   const recalculateDayRoute = useTripStore((s) => s.recalculateDayRoute);
+  const setMobileSheetSnap = useTripStore((s) => s.setMobileSheetSnap);
+
+  const [editingDurationStopId, setEditingDurationStopId] = React.useState<
+    string | null
+  >(null);
+  const [mobileMenuStopId, setMobileMenuStopId] = React.useState<string | null>(
+    null
+  );
 
   const editLocked = isGeneratingPlan || isChatSending;
   const color = getDayColor(day.day_index);
@@ -117,9 +151,11 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
   const showPlanBToggle =
     isPlanBActive || hasIndoorBackup || Boolean(day.weather_alert);
 
+  const routeChainSummary = day.stops.map((s) => s.name).join(' → ');
+
   return (
-    <article className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-sm space-y-3">
-      {/* 当日标题与独立拆分的 4 类交通方式切换 */}
+    <article className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm space-y-3">
+      {/* 当日标题、路线串联速览链、顺路优化按钮与交通方式切换 */}
       <div className="space-y-2 pb-2.5 border-b border-slate-100">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -127,7 +163,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
               className="px-2.5 py-1 rounded-full text-xs font-bold text-white shrink-0"
               style={{ backgroundColor: color.main }}
             >
-              Day {day.day_index}
+              第{day.day_index}天
             </span>
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-slate-900 truncate">
@@ -137,12 +173,24 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 no-print">
+          <div className="flex items-center gap-1.5 no-print">
             {recalculating && (
               <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 font-medium">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 算路中
               </span>
+            )}
+            {day.stops.length >= 2 && (
+              <button
+                type="button"
+                disabled={editLocked || recalculating}
+                onClick={() => optimizeDayRouteOrder(day.day_index)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200/80 text-xs font-semibold transition disabled:opacity-40"
+                title="按地理位置与营业时间窗一键消除折返绕路并重绘真实道路"
+              >
+                <Route className="w-3 h-3" />
+                顺路优化
+              </button>
             )}
             <select
               disabled={editLocked}
@@ -167,7 +215,15 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
           </div>
         </div>
 
-        {/* 第二行控制条：实时体力步数量化徽章 + 三档节奏秒切滑块 + 室内 Plan B 开关 */}
+        {/* 杂志式当日路线箭头速览链（对标视频 01:28 & 01:58） */}
+        {routeChainSummary && (
+          <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200/60 rounded-xl px-2.5 py-1.5 leading-relaxed">
+            <span className="font-semibold text-slate-800">路线串联：</span>
+            {routeChainSummary}
+          </div>
+        )}
+
+        {/* 控制条：实时体力步数量化徽章 + 三档节奏秒切滑块 + 室内 Plan B 开关 */}
         {day.stops.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <span
@@ -310,7 +366,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
         </div>
       )}
 
-      {/* 有序站点时间轴列表 */}
+      {/* 有序站点时间轴列表（带早/午/晚分时段杂志标签） */}
       <div className="space-y-1">
         {day.stops.map((stop, idx) => {
           const isSelected = selectedStopId === stop.id;
@@ -327,8 +383,24 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
               (matchedSeg.mode === 'subway' || matchedSeg.mode === 'bus')
             );
 
+          const period = getTimePeriodTag(stop.start_time, idx);
+          const prevPeriod =
+            idx > 0
+              ? getTimePeriodTag(day.stops[idx - 1].start_time, idx - 1)
+              : null;
+          const showPeriodHeader = !prevPeriod || prevPeriod.key !== period.key;
+
           return (
             <React.Fragment key={stop.id}>
+              {showPeriodHeader && day.stops.length >= 2 && (
+                <div className="pt-1.5 pb-1 flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-bold">
+                    {period.label}
+                  </span>
+                  <div className="flex-1 h-px bg-slate-100" />
+                </div>
+              )}
+
               <div
                 onMouseEnter={() => setHoveredStopId(stop.id)}
                 onMouseLeave={() => setHoveredStopId(null)}
@@ -342,7 +414,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                     : 'border-slate-200/80 hover:border-slate-300 bg-white'
                 }`}
               >
-                <div className="flex gap-3">
+                <div className="flex gap-2.5 sm:gap-3">
                   <img
                     src={stop.image_url || makeFallbackCoverSvg(stop.name, idx)}
                     alt={stop.name}
@@ -353,7 +425,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                       target.onerror = null;
                       target.src = makeFallbackCoverSvg(stop.name, idx);
                     }}
-                    className="w-20 h-20 rounded-lg object-cover shrink-0 bg-slate-100 border border-slate-200/60"
+                    className="w-16 h-16 sm:w-20 sm:h-20 rounded-lg object-cover shrink-0 bg-slate-100 border border-slate-200/60"
                   />
 
                   <div className="flex-1 min-w-0">
@@ -435,64 +507,119 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                       </div>
                     )}
 
-                    {/* 底部时长/花费微调与操作按钮栏 */}
+                    {/* 底部停留时长（点击微调，禁滚轮误改）与只读参考价格标签栏 */}
                     <div
                       className="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-100"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center gap-3 text-[11px] text-slate-600">
-                        <label className="inline-flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-slate-400" />
-                          <input
-                            type="number"
-                            min={10}
-                            max={600}
-                            step={10}
+                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-600">
+                        {editingDurationStopId === stop.id && !editLocked ? (
+                          <label className="inline-flex items-center gap-1">
+                            <Clock className="w-3 h-3 text-blue-500" />
+                            <input
+                              type="number"
+                              min={10}
+                              max={600}
+                              step={10}
+                              autoFocus
+                              value={stop.visit_duration}
+                              onWheel={(e) => e.currentTarget.blur()}
+                              onBlur={() => setEditingDurationStopId(null)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === 'Escape') {
+                                  setEditingDurationStopId(null);
+                                }
+                              }}
+                              onChange={(e) =>
+                                updateStopMeta(day.day_index, stop.id, {
+                                  visit_duration: Math.max(
+                                    10,
+                                    Number(e.target.value) || 30
+                                  ),
+                                })
+                              }
+                              className="w-14 rounded border border-blue-400 px-1 py-0.5 text-center text-[11px] font-semibold focus:outline-none focus:ring-1 focus:ring-blue-500"
+                            />
+                            <span>分钟</span>
+                          </label>
+                        ) : (
+                          <button
+                            type="button"
                             disabled={editLocked}
-                            value={stop.visit_duration}
-                            onChange={(e) =>
-                              updateStopMeta(day.day_index, stop.id, {
-                                visit_duration: Math.max(
-                                  10,
-                                  Number(e.target.value) || 30
-                                ),
-                              })
-                            }
-                            className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center text-[11px] font-semibold"
-                          />
-                          <span>分钟</span>
-                        </label>
+                            onClick={() => setEditingDurationStopId(stop.id)}
+                            title="点击微调本站停留时长（自动顺延后续到达时间）"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200/80 text-slate-700 font-medium transition disabled:opacity-50"
+                          >
+                            <Clock className="w-3 h-3 text-slate-400" />
+                            <span>建议玩 {stop.visit_duration} 分钟</span>
+                          </button>
+                        )}
 
-                        <label className="inline-flex items-center gap-1">
-                          <span>¥</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={99999}
-                            disabled={editLocked}
-                            value={stop.cost}
-                            onChange={(e) =>
-                              updateStopMeta(day.day_index, stop.id, {
-                                cost: Math.max(0, Number(e.target.value) || 0),
-                              })
-                            }
-                            className="w-14 rounded border border-slate-200 px-1 py-0.5 text-center text-[11px] font-semibold"
-                          />
-                        </label>
+                        {stop.kind === 'meal' ? (
+                          stop.cost > 0 ? (
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50/90 text-amber-800 border border-amber-200/70 font-semibold"
+                              title="数据源自高德地图商户参考人均消费"
+                            >
+                              参考人均 ¥{stop.cost}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-medium">
+                              丰俭由人
+                            </span>
+                          )
+                        ) : stop.cost <= 0 ||
+                          /(免费公立|免费开放|免门票|免票|免费参观)/.test(
+                            stop.description || ''
+                          ) ? (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 font-semibold"
+                            title="公立免费场馆或开放式街区，免首道门票"
+                          >
+                            免费开放
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold"
+                            title="数据源自高德地图 POI 参考票价"
+                          >
+                            门票参考 ¥{stop.cost}
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1 no-print">
                         {coordValid && (
                           <a
-                            href={buildAmapNavigationToUri(stop.location, stop.name, day.transportation)}
+                            href={buildAmapNavigationToUri(
+                              stop.location,
+                              stop.name,
+                              day.transportation
+                            )}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition"
+                            className="inline-flex items-center gap-0.5 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold transition"
                             title="一键导航到这一站（高德地图，默认从你当前位置出发）"
                           >
                             <Navigation className="w-3 h-3" />
                             导航
                           </a>
+                        )}
+                        {/* 移动端一键展开大地图定位此站 */}
+                        {coordValid && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveDayIndex(day.day_index);
+                              setSelectedStopId(stop.id);
+                              setMobileSheetSnap('map');
+                            }}
+                            className="lg:hidden inline-flex items-center gap-0.5 px-2 py-1 rounded-md bg-slate-100 text-slate-700 active:bg-slate-200 text-[11px] font-semibold transition"
+                            title="展开全屏大地图查看此站"
+                          >
+                            <MapPin className="w-3 h-3 text-blue-600" />
+                            大地图
+                          </button>
                         )}
                         <button
                           type="button"
@@ -502,51 +629,134 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                               fallbackStop: stop,
                             })
                           }
-                          className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-blue-600"
+                          className="p-1.5 sm:p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-blue-600"
                           title="查看高德 POI 详情与大图"
                         >
                           <Info className="w-3.5 h-3.5" />
                         </button>
-                        {coordValid && (
-                          <a
-                            href={buildAmapMarkerUri(stop.location, stop.name)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-blue-600"
-                            title="打开高德地图查看此站"
+
+                        {/* 桌面端（>= sm）保持内联操作图标；手机端收纳进 ⋯ 抽屉行，防止拇指滑动误删站点 */}
+                        <div className="hidden sm:flex items-center gap-1">
+                          {coordValid && (
+                            <a
+                              href={buildAmapMarkerUri(stop.location, stop.name)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-blue-600"
+                              title="打开高德地图查看此站"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            disabled={editLocked || idx === 0}
+                            onClick={() => moveStop(day.day_index, idx, 'up')}
+                            className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
+                            title="上移一站（自动重算路线与到达时间）"
                           >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={editLocked || idx === day.stops.length - 1}
+                            onClick={() => moveStop(day.day_index, idx, 'down')}
+                            className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
+                            title="下移一站（自动重算路线与到达时间）"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={editLocked}
+                            onClick={() => moveStopToUnassigned(day.day_index, idx)}
+                            className="p-1 rounded hover:bg-amber-50 text-slate-400 hover:text-amber-600 disabled:opacity-30"
+                            title="暂不删掉，先移入「待安排」心愿单"
+                          >
+                            <Bookmark className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={editLocked}
+                            onClick={() => removeStop(day.day_index, idx)}
+                            className="p-1 rounded hover:bg-red-50 text-slate-400 hover:text-red-600 disabled:opacity-30"
+                            title="移除此站"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMobileMenuStopId((cur) =>
+                              cur === stop.id ? null : stop.id
+                            )
+                          }
+                          aria-label="调整或移除此站"
+                          className="sm:hidden p-1.5 rounded hover:bg-slate-100 text-slate-500"
+                        >
+                          <MoreHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 手机端展开的宽间距防误触站点调整菜单 */}
+                    {mobileMenuStopId === stop.id && (
+                      <div
+                        className="sm:hidden mt-2 pt-2 border-t border-dashed border-slate-200 grid grid-cols-4 gap-1.5 text-[11px] no-print"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
                           disabled={editLocked || idx === 0}
-                          onClick={() => moveStop(day.day_index, idx, 'up')}
-                          className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
-                          title="上移一站（自动重算路线与到达时间）"
+                          onClick={() => {
+                            setMobileMenuStopId(null);
+                            moveStop(day.day_index, idx, 'up');
+                          }}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-medium disabled:opacity-35"
                         >
-                          <ArrowUp className="w-3.5 h-3.5" />
+                          <ArrowUp className="w-3 h-3" />
+                          上移
                         </button>
                         <button
                           type="button"
                           disabled={editLocked || idx === day.stops.length - 1}
-                          onClick={() => moveStop(day.day_index, idx, 'down')}
-                          className="p-1 rounded hover:bg-slate-100 text-slate-500 disabled:opacity-30"
-                          title="下移一站（自动重算路线与到达时间）"
+                          onClick={() => {
+                            setMobileMenuStopId(null);
+                            moveStop(day.day_index, idx, 'down');
+                          }}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-medium disabled:opacity-35"
                         >
-                          <ArrowDown className="w-3.5 h-3.5" />
+                          <ArrowDown className="w-3 h-3" />
+                          下移
                         </button>
                         <button
                           type="button"
                           disabled={editLocked}
-                          onClick={() => removeStop(day.day_index, idx)}
-                          className="p-1 rounded hover:bg-red-50 text-slate-400 hover:text-red-600 disabled:opacity-30"
-                          title="移除此站"
+                          onClick={() => {
+                            setMobileMenuStopId(null);
+                            moveStopToUnassigned(day.day_index, idx);
+                          }}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-amber-50 text-amber-800 font-medium disabled:opacity-35"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Bookmark className="w-3 h-3" />
+                          待安排
+                        </button>
+                        <button
+                          type="button"
+                          disabled={editLocked}
+                          onClick={() => {
+                            setMobileMenuStopId(null);
+                            removeStop(day.day_index, idx);
+                          }}
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-red-50 text-red-600 font-medium disabled:opacity-35"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          删除
                         </button>
                       </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -556,7 +766,6 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                 <div className="ml-5 pl-3.5 border-l-2 border-dashed border-slate-200 py-2 space-y-1.5 text-[11px] text-slate-600">
                   {matchedSeg && matchedSeg.path && matchedSeg.path.length >= 2 ? (
                     <>
-                      {/* 第一行：总距离、总耗时、实际方式角标与外部导航 */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                           <Navigation className="w-3 h-3 text-blue-500 shrink-0" />
@@ -599,7 +808,6 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                         )}
                       </div>
 
-                      {/* 第二行（条件显示）：无地铁/远郊无公交/跨县无接驳等跨方式自动跳转原因高亮条 */}
                       {matchedSeg.fallback_reason && (
                         <div className="rounded-lg bg-amber-50 border border-amber-200/90 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start gap-1.5 leading-snug">
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
@@ -607,14 +815,17 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                         </div>
                       )}
 
-                      {/* 第三行：可视化分段换乘/接驳跳转链路 */}
                       {matchedSeg.steps && matchedSeg.steps.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1 pt-0.5">
                           {matchedSeg.steps.map((st, sIdx) => {
                             const badge = getStepBadgeStyle(st.kind);
-                            const hasStations = Boolean(st.from_stop || st.to_stop);
+                            const hasStations = Boolean(
+                              st.from_stop || st.to_stop
+                            );
                             return (
-                              <React.Fragment key={`${st.kind}_${st.label}_${sIdx}`}>
+                              <React.Fragment
+                                key={`${st.kind}_${st.label}_${sIdx}`}
+                              >
                                 {sIdx > 0 && (
                                   <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
                                 )}
@@ -622,12 +833,17 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
                                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] leading-tight ${badge.cls}`}
                                 >
                                   <span>{badge.icon}</span>
-                                  <span className="font-semibold">{st.label}</span>
+                                  <span className="font-semibold">
+                                    {st.label}
+                                  </span>
                                   {hasStations && (
                                     <span className="opacity-85">
                                       ({st.from_stop || '起点'}
                                       {st.to_stop ? ` → ${st.to_stop}` : ''}
-                                      {st.stop_count ? ` · ${st.stop_count}站` : ''})
+                                      {st.stop_count
+                                        ? ` · ${st.stop_count}站`
+                                        : ''}
+                                      )
                                     </span>
                                   )}
                                 </div>
@@ -664,7 +880,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
 
         {day.stops.length === 0 && (
           <div className="text-xs text-slate-400 text-center py-6 border border-dashed border-slate-200 rounded-xl">
-            当日暂无站点，可点击下方按钮手动搜索添加或让 AI 推荐
+            当日暂无站点，可点击下方按钮手动搜索添加或从「待安排」一键排入
           </div>
         )}
       </div>
@@ -677,7 +893,7 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
         className="no-print w-full py-2 rounded-xl border border-dashed border-slate-300 hover:border-blue-400 hover:bg-blue-50/40 text-xs font-semibold text-slate-600 hover:text-blue-700 flex items-center justify-center gap-1.5 disabled:opacity-40 transition"
       >
         <Plus className="w-3.5 h-3.5" />
-        搜索高德地点加入 Day {day.day_index}
+        添加地点 / 活动至第 {day.day_index} 天
       </button>
     </article>
   );

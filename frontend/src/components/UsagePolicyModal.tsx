@@ -5,7 +5,7 @@ import type { UsagePolicy } from '@/types/protocol';
 
 /** 后端未返回 usage_policy（如旧版后端/健康检查失败）时的兜底展示值，与后端默认值一致 */
 const DEFAULT_POLICY: UsagePolicy = {
-  llm_timeout_ms: 60_000,
+  llm_timeout_ms: 360_000,
   llm_max_retries: 1,
   llm_daily_plan_limit: 20,
   llm_daily_chat_limit: 100,
@@ -42,14 +42,14 @@ export const UsagePolicyModal: React.FC<UsagePolicyModalProps> = ({ open, onClos
 
   return (
     <div
-      className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+      className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="使用额度、超时与限流说明"
-        className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[88vh] overflow-y-auto"
+        className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[88dvh] sm:max-h-[88vh] overflow-y-auto pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">

@@ -242,15 +242,15 @@ export const PlanFormModal: React.FC = () => {
     ? usagePolicy.llm_timeout_ms >= 1000
       ? `${Math.round(usagePolicy.llm_timeout_ms / 1000)} 秒`
       : `${usagePolicy.llm_timeout_ms} 毫秒`
-    : '60 秒';
+    : '360 秒';
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[92vh] overflow-y-auto">
-        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 no-print">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[92dvh] sm:max-h-[92vh] overflow-y-auto">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-blue-600" />
+              <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
               定制国内旅行路线规划
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -261,7 +261,7 @@ export const PlanFormModal: React.FC = () => {
             <button
               type="button"
               onClick={() => setFormModalOpen(false)}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 shrink-0"
               title="关闭弹窗"
             >
               <X className="w-4 h-4" />
@@ -269,7 +269,7 @@ export const PlanFormModal: React.FC = () => {
           )}
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-4 sm:p-6 pb-safe space-y-4">
           {/* 未登录游客单次体验提示条 */}
           {!user && (
             <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-amber-900">
@@ -327,8 +327,8 @@ export const PlanFormModal: React.FC = () => {
             </div>
           </div>
 
-          {/* 日期与天数双向联动 */}
-          <div className="grid grid-cols-3 gap-3">
+          {/* 日期与天数双向联动（手机端 2 列折行防日期控件截断，桌面端 3 列并排） */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 出发日期
@@ -358,7 +358,7 @@ export const PlanFormModal: React.FC = () => {
                 className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
-            <div>
+            <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 天数 ({MIN_TRAVEL_DAYS}~{MAX_TRAVEL_DAYS}天)
               </label>
@@ -377,8 +377,8 @@ export const PlanFormModal: React.FC = () => {
             </div>
           </div>
 
-          {/* 交通方式与住宿偏好 */}
-          <div className="grid grid-cols-2 gap-3">
+          {/* 交通方式与住宿偏好（手机端单列不截断下拉文案，>=sm 双列） */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 主要市内交通
@@ -419,10 +419,10 @@ export const PlanFormModal: React.FC = () => {
 
           {/* 出行体力与节奏滑块 */}
           <div>
-            <label className="text-xs font-semibold text-slate-700 mb-1.5 flex items-center justify-between">
+            <label className="text-xs font-semibold text-slate-700 mb-1.5 flex flex-wrap items-center justify-between gap-1">
               <span className="inline-flex items-center gap-1">
-                <Gauge className="w-3.5 h-3.5 text-blue-600" />
-                出行节奏强度（生成后仍可按天自由伸缩）
+                <Gauge className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                出行节奏强度
               </span>
               <span className="text-[11px] font-normal text-slate-500">
                 {pace === 'relaxed'

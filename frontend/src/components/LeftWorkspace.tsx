@@ -1,10 +1,29 @@
-import React from 'react';
-import { Compass, History, Sparkles } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  History,
+  ListTree,
+  Plus,
+  Sparkles,
+  Wallet,
+} from 'lucide-react';
 import { useTripStore } from '@/stores/tripStore';
 import { getDayColor } from '@/utils/format';
 import { BudgetCard } from './BudgetCard';
 import { ChatAssistantPanel } from './ChatAssistantPanel';
 import { DayTimeline } from './DayTimeline';
+import {
+  BudgetAndBookingPanel,
+  InspirationFeedPanel,
+} from './InspirationAndBudgetTabs';
+import {
+  TripOverviewPanel,
+  UnassignedWishlistPanel,
+} from './OverviewAndWishlistView';
+import { RichTravelTipsCard } from './RichTravelText';
 import { TripValidator } from './TripValidator';
 import { WeatherStrip } from './WeatherStrip';
 
@@ -12,13 +31,21 @@ export const LeftWorkspace: React.FC = () => {
   const tripPlan = useTripStore((s) => s.tripPlan);
   const savedPlans = useTripStore((s) => s.savedPlans);
   const activeDayIndex = useTripStore((s) => s.activeDayIndex);
+  const workspaceTab = useTripStore((s) => s.workspaceTab);
+  const itinerarySubView = useTripStore((s) => s.itinerarySubView);
+
   const setActiveDayIndex = useTripStore((s) => s.setActiveDayIndex);
+  const setWorkspaceTab = useTripStore((s) => s.setWorkspaceTab);
+  const setItinerarySubView = useTripStore((s) => s.setItinerarySubView);
+  const setAddingPoiForDayIndex = useTripStore((s) => s.setAddingPoiForDayIndex);
   const setFormModalOpen = useTripStore((s) => s.setFormModalOpen);
   const setSavedDrawerOpen = useTripStore((s) => s.setSavedDrawerOpen);
 
+  const [mobileWeatherOpen, setMobileWeatherOpen] = useState(false);
+
   if (!tripPlan) {
     return (
-      <div className="h-full flex flex-col items-center justify-center p-8 text-center bg-white">
+      <div className="h-full flex flex-col items-center justify-center p-6 sm:p-8 text-center bg-white">
         <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
           <Compass className="w-6 h-6" />
         </div>
@@ -57,75 +84,255 @@ export const LeftWorkspace: React.FC = () => {
       ? tripPlan.days
       : tripPlan.days.filter((d) => d.day_index === activeDayIndex);
 
+  const firstWeather = tripPlan.weather_info?.[0];
+  const unassignedCount = tripPlan.unassigned_stops?.length ?? 0;
+
   return (
     <div className="h-full flex flex-col bg-slate-50/70 print-full-width">
-      {/* 可滚动行程主体区 */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3.5 print-full-width">
-        {/* 打印专属标题 */}
-        <div className="hidden print:block pb-2 border-b border-slate-300">
-          <h1 className="text-xl font-bold text-slate-900">
-            {tripPlan.city} {tripPlan.travel_days} 日旅行路线攻略（{tripPlan.start_date} ~{' '}
-            {tripPlan.end_date}）
-          </h1>
-        </div>
-
-        {/* 总体出行建议 */}
-        {tripPlan.overall_suggestions && (
-          <div className="bg-blue-50/70 border border-blue-200/70 rounded-2xl p-3 text-xs text-slate-700 leading-relaxed">
-            <span className="font-bold text-blue-800">出行贴士：</span>
-            {tripPlan.overall_suggestions}
-          </div>
-        )}
-
-        <WeatherStrip />
-        <BudgetCard />
-        {/* 行程智能校验提醒（闭馆日 / 超距 / 同类馆 / 时间重叠） */}
-        <TripValidator plan={tripPlan} />
-
-        {/* 左栏天数切换 Tab（与右侧地图联动） */}
-        <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 no-print">
-          <button
-            type="button"
-            onClick={() => setActiveDayIndex('all')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition ${
-              activeDayIndex === 'all'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            全部 ({tripPlan.days.length}天)
-          </button>
-          {tripPlan.days.map((d) => {
-            const c = getDayColor(d.day_index);
-            const active = activeDayIndex === d.day_index;
+      {/* 工作台顶栏三态切换（对标携程线路工作台：行程详情 / 周边灵感 / 费用与预约） */}
+      <div className="bg-white border-b border-slate-200/80 px-3 sm:px-4 shrink-0 no-print">
+        <div className="grid grid-cols-3 gap-1">
+          {(
+            [
+              { key: 'itinerary', label: '行程详情' },
+              { key: 'inspiration', label: '周边灵感' },
+              {
+                key: 'budget',
+                label: `费用与预约`,
+                badge: `¥${tripPlan.budget?.total ?? 0}`,
+              },
+            ] as const
+          ).map((tab) => {
+            const active = workspaceTab === tab.key;
             return (
               <button
-                key={d.day_index}
+                key={tab.key}
                 type="button"
-                onClick={() => setActiveDayIndex(d.day_index)}
-                style={active ? { backgroundColor: c.main, color: '#fff' } : undefined}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition ${
+                onClick={() => setWorkspaceTab(tab.key)}
+                className={`relative py-2.5 text-xs font-bold flex items-center justify-center gap-1 transition ${
                   active
-                    ? 'shadow-sm'
-                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    ? 'text-blue-600'
+                    : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                Day {d.day_index} · {d.stops.length}站
+                <span>{tab.label}</span>
+                {'badge' in tab && tab.badge && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      active
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
+                {active && (
+                  <span className="absolute bottom-0 left-6 right-6 h-0.5 rounded-full bg-blue-600" />
+                )}
               </button>
             );
           })}
         </div>
-
-        {/* 每日行程时间轴 */}
-        <div className="space-y-4">
-          {visibleDays.map((day) => (
-            <DayTimeline key={day.day_index} day={day} />
-          ))}
-        </div>
       </div>
 
-      {/* 底部驻留 AI 对话微调面板 */}
-      <ChatAssistantPanel />
+      {/* 可滚动工作台主体区（移动端底部预留空间给常驻「继续问 AI 调整线路」悬浮条） */}
+      <div className="flex-1 overflow-y-auto px-3 py-3 sm:p-4 pb-20 lg:pb-4 space-y-3 sm:space-y-3.5 print-full-width">
+        {/* 打印专属标题 */}
+        <div className="hidden print:block pb-2 border-b border-slate-300">
+          <h1 className="text-xl font-bold text-slate-900">
+            {tripPlan.city} {tripPlan.travel_days} 日旅行路线攻略（
+            {tripPlan.start_date} ~ {tripPlan.end_date}）
+          </h1>
+        </div>
+
+        {workspaceTab === 'inspiration' ? (
+          <InspirationFeedPanel plan={tripPlan} />
+        ) : workspaceTab === 'budget' ? (
+          <BudgetAndBookingPanel plan={tripPlan} />
+        ) : (
+          <>
+            {/* 移动端紧凑天气预算速览条 + 结构化富文本攻略贴士 */}
+            <div className="lg:hidden space-y-2.5 no-print">
+              <button
+                type="button"
+                onClick={() => setMobileWeatherOpen((v) => !v)}
+                className="w-full rounded-2xl bg-white border border-slate-200/90 px-3.5 py-2 shadow-sm flex items-center justify-between gap-2 text-left"
+              >
+                <div className="flex items-center gap-2 min-w-0 text-xs">
+                  <Wallet className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span className="font-bold text-slate-900 shrink-0">
+                    预估 ¥{tripPlan.budget?.total ?? 0}
+                  </span>
+                  {firstWeather && (
+                    <span className="text-slate-500 truncate">
+                      · {firstWeather.day_weather} {firstWeather.night_temp}~
+                      {firstWeather.day_temp}°C
+                    </span>
+                  )}
+                </div>
+                <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-blue-600 shrink-0">
+                  {mobileWeatherOpen ? '收起天气/预算' : '天气与预算'}
+                  {mobileWeatherOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </span>
+              </button>
+
+              {mobileWeatherOpen && (
+                <div className="space-y-2.5">
+                  <WeatherStrip />
+                  <BudgetCard />
+                </div>
+              )}
+
+              <RichTravelTipsCard plan={tripPlan} defaultCollapsedOnMobile />
+            </div>
+
+            {/* 桌面端（>= lg）及打印模式：结构化富文本攻略贴士 + 天气条 + 预算四宫格 */}
+            <div className="hidden lg:block print:block space-y-3">
+              <RichTravelTipsCard plan={tripPlan} />
+              <WeatherStrip />
+              <BudgetCard />
+            </div>
+
+            {/* 行程智能校验提醒（闭馆日 / 雨天改室内等关键操作始终可见） */}
+            <TripValidator plan={tripPlan} />
+
+            {/* 吸顶日程胶囊栏（≡ 总览 / 全部细览 / 第1天..第N天 / 待安排 + 快捷加站） */}
+            <div className="sticky -top-3 sm:-top-4 z-10 -mx-3 px-3 sm:-mx-4 sm:px-4 py-1.5 bg-slate-50/95 backdrop-blur-sm flex items-center gap-1.5 overflow-x-auto no-scrollbar no-print">
+              <button
+                type="button"
+                onClick={() => {
+                  setItinerarySubView('overview');
+                  setActiveDayIndex('all');
+                }}
+                className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                  itinerarySubView === 'overview'
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <ListTree className="w-3.5 h-3.5" />
+                <span>总览</span>
+              </button>
+
+              {tripPlan.days.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setItinerarySubView('days');
+                    setActiveDayIndex('all');
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                    itinerarySubView === 'days' && activeDayIndex === 'all'
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  全部 ({tripPlan.days.length}天)
+                </button>
+              )}
+
+              {tripPlan.days.map((d) => {
+                const c = getDayColor(d.day_index);
+                const active =
+                  itinerarySubView === 'days' && activeDayIndex === d.day_index;
+                return (
+                  <button
+                    key={d.day_index}
+                    type="button"
+                    onClick={() => {
+                      setItinerarySubView('days');
+                      setActiveDayIndex(d.day_index);
+                    }}
+                    style={
+                      active ? { backgroundColor: c.main, color: '#fff' } : undefined
+                    }
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                      active
+                        ? 'shadow-sm'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    第{d.day_index}天 · {d.stops.length}站
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setItinerarySubView('unassigned');
+                  setActiveDayIndex('all');
+                }}
+                className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                  itinerarySubView === 'unassigned'
+                    ? 'bg-amber-500 text-white shadow-sm'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Bookmark
+                  className={`w-3 h-3 ${
+                    itinerarySubView === 'unassigned'
+                      ? 'text-white'
+                      : 'text-amber-500'
+                  }`}
+                />
+                <span>待安排</span>
+                {unassignedCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      itinerarySubView === 'unassigned'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-amber-50 text-amber-700'
+                    }`}
+                  >
+                    {unassignedCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setAddingPoiForDayIndex(
+                    itinerarySubView === 'unassigned'
+                      ? 'unassigned'
+                      : typeof activeDayIndex === 'number'
+                        ? activeDayIndex
+                        : tripPlan.days[0]?.day_index ?? 1
+                  )
+                }
+                title="快速搜索添加地点"
+                className="p-1.5 rounded-xl bg-white border border-slate-200 text-slate-600 hover:text-blue-600 hover:border-blue-300 shrink-0 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* 子视图内容切换：总览大纲 / 待安排心愿单 / 按日时间轴细览 */}
+            {itinerarySubView === 'overview' ? (
+              <TripOverviewPanel plan={tripPlan} />
+            ) : itinerarySubView === 'unassigned' ? (
+              <UnassignedWishlistPanel plan={tripPlan} />
+            ) : (
+              <div className="space-y-3.5 sm:space-y-4">
+                {visibleDays.map((day) => (
+                  <DayTimeline key={day.day_index} day={day} />
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* 桌面端（>= lg）底部常驻 AI 微调面板；移动端通过底部常驻发光胶囊唤起半屏抽屉 */}
+      <div className="hidden lg:block shrink-0 no-print">
+        <ChatAssistantPanel />
+      </div>
     </div>
   );
 };

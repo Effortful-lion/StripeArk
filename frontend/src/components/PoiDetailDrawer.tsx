@@ -61,8 +61,14 @@ export const PoiDetailDrawer: React.FC = () => {
         : [makeFallbackCoverSvg(displayName)];
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex justify-end no-print">
-      <div className="bg-white w-full max-w-md h-full shadow-2xl border-l border-slate-200 flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-end sm:items-stretch justify-end no-print"
+      onClick={() => setInspectingPoi(null)}
+    >
+      <div
+        className="bg-white w-full sm:max-w-md h-[86dvh] sm:h-full rounded-t-2xl sm:rounded-none shadow-2xl border-t sm:border-t-0 sm:border-l border-slate-200 flex flex-col overflow-hidden pb-safe"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 truncate">
             {displayName}

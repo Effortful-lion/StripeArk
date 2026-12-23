@@ -216,3 +216,79 @@ export function createRequestAbortSignal(
   res.on('close', onClose);
   return controller.signal;
 }
+
+export interface SseStreamChannel {
+  sendStage: (stage: string) => void;
+  sendDelta: (delta: string) => void;
+  sendDone: <T>(data: T) => void;
+  sendError: (err: unknown) => void;
+  close: () => void;
+}
+
+/**
+ * 开启标准 Server-Sent Events (SSE) 实时流通道（含 15s 保活心跳与防代理缓冲头）
+ */
+export function startSseStream(res: ServerResponse): SseStreamChannel {
+  applyCorsHeaders(res);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
+
+  let closed = false;
+  const writeEvent = (event: string, payload: unknown) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const heartbeat = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    res.write(': ping\n\n');
+  }, 15_000);
+  heartbeat.unref?.();
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
+  };
+
+  res.on('close', () => {
+    closed = true;
+    clearInterval(heartbeat);
+  });
+
+  return {
+    sendStage: (stage) => {
+      if (stage) writeEvent('stage', { stage });
+    },
+    sendDelta: (delta) => {
+      if (delta) writeEvent('delta', { delta });
+    },
+    sendDone: (data) => {
+      writeEvent('done', { data });
+      close();
+    },
+    sendError: (err) => {
+      const isBackendErr = err instanceof BackendError;
+      const code: ApiErrorCode = isBackendErr ? err.code : 'INTERNAL_ERROR';
+      const message = isBackendErr
+        ? err.message || '请求处理失败'
+        : '服务器内部处理异常，请稍后重试';
+      appendBackendLog(isBackendErr && err.httpStatus < 500 ? 'WARN' : 'ERROR', 'sse_stream_error', {
+        requestId: getRequestId(res),
+        code,
+        message: err instanceof Error ? err.message : String(err ?? ''),
+      });
+      writeEvent('error', { message, error_code: code });
+      close();
+    },
+    close,
+  };
+}

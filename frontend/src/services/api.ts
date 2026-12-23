@@ -1,18 +1,21 @@
 import {
   API_ENDPOINTS,
+  SHARE_API_ENDPOINTS,
+  STREAM_API_ENDPOINTS,
   type HealthData,
   type POIDetail,
   type POIItem,
   type POISearchQuery,
   type RouteCalcData,
   type RouteCalcRequest,
+  type ShareCreateData,
   type TripChatData,
   type TripChatRequest,
   type TripPlan,
   type TripPlanRequest,
   type WeatherInfo,
 } from '@/types/protocol';
-import { requestApi } from './http';
+import { requestApi, requestSseStream } from './http';
 
 // 边界 #11：POI 详情会话级内存缓存，重复点击同一气泡 0 重复请求
 const poiDetailCache = new Map<string, POIDetail>();
@@ -26,7 +29,7 @@ export async function checkHealth(signal?: AbortSignal): Promise<HealthData> {
   });
 }
 
-/** [2] POST /api/trip/plan（长耗时 120s 超时） */
+/** [2] POST /api/trip/plan（长耗时 380s 超时包络，覆盖后端 360s 大模型推理窗口） */
 export async function createTripPlan(
   payload: TripPlanRequest,
   signal?: AbortSignal
@@ -35,11 +38,27 @@ export async function createTripPlan(
     method: 'POST',
     body: payload,
     signal,
-    timeoutMs: 120_000,
+    timeoutMs: 380_000,
   });
 }
 
-/** [3] POST /api/trip/chat（长耗时 120s 超时） */
+/** [2-Stream] POST /api/trip/plan/stream（SSE 实时阶段与字数进度流） */
+export async function createTripPlanStream(
+  payload: TripPlanRequest,
+  opts?: {
+    signal?: AbortSignal;
+    onStage?: (stage: string) => void;
+  }
+): Promise<TripPlan> {
+  return requestSseStream<TripPlan>(STREAM_API_ENDPOINTS.TRIP_PLAN_STREAM, {
+    body: payload,
+    signal: opts?.signal,
+    timeoutMs: 380_000,
+    onStage: opts?.onStage,
+  });
+}
+
+/** [3] POST /api/trip/chat（长耗时 380s 超时包络，覆盖后端 360s 大模型推理窗口） */
 export async function chatTripPlan(
   payload: TripChatRequest,
   signal?: AbortSignal
@@ -48,7 +67,25 @@ export async function chatTripPlan(
     method: 'POST',
     body: payload,
     signal,
-    timeoutMs: 120_000,
+    timeoutMs: 380_000,
+  });
+}
+
+/** [3-Stream] POST /api/trip/chat/stream（SSE 逐字打字机 + 算路实时阶段流） */
+export async function chatTripPlanStream(
+  payload: TripChatRequest,
+  opts?: {
+    signal?: AbortSignal;
+    onStage?: (stage: string) => void;
+    onDelta?: (delta: string) => void;
+  }
+): Promise<TripChatData> {
+  return requestSseStream<TripChatData>(STREAM_API_ENDPOINTS.TRIP_CHAT_STREAM, {
+    body: payload,
+    signal: opts?.signal,
+    timeoutMs: 380_000,
+    onStage: opts?.onStage,
+    onDelta: opts?.onDelta,
   });
 }
 
@@ -116,5 +153,30 @@ export async function getCityWeather(
     signal,
     timeoutMs: 35_000,
     retryOnRateLimit: true,
+  });
+}
+
+/** [S1] POST /api/shares —— 生成或复用 8 位 Base62 分享短码 */
+export async function createShortShare(
+  plan: TripPlan,
+  signal?: AbortSignal
+): Promise<ShareCreateData> {
+  return requestApi<ShareCreateData>(SHARE_API_ENDPOINTS.CREATE, {
+    method: 'POST',
+    body: { plan },
+    signal,
+    timeoutMs: 12_000,
+  });
+}
+
+/** [S2] GET /api/shares/:code —— 免登录读取只读分享行程快照 */
+export async function getShortShare(
+  code: string,
+  signal?: AbortSignal
+): Promise<TripPlan> {
+  return requestApi<TripPlan>(SHARE_API_ENDPOINTS.GET(code), {
+    method: 'GET',
+    signal,
+    timeoutMs: 12_000,
   });
 }

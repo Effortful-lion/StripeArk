@@ -1,5 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { closeCacheDb } from './cache/sqliteCache.ts';
 import { closeUserDb } from './services/userStore.ts';
 import { getConfig, isAmapReady, isLlmReady } from './config.ts';
@@ -27,9 +28,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function getLanIpv4List(): string[] {
+  const ips: string[] = [];
+  const nets = os.networkInterfaces();
+  for (const [name, list] of Object.entries(nets)) {
+    if (!list || name.startsWith('utun')) continue;
+    for (const info of list) {
+      if (info.family === 'IPv4' && !info.internal) {
+        ips.push(info.address);
+      }
+    }
+  }
+  return ips;
+}
+
 server.listen(cfg.port, cfg.host, () => {
+  const lanHint =
+    cfg.host === '0.0.0.0' || cfg.host === '::'
+      ? getLanIpv4List()
+          .map((ip) => `http://${ip}:${cfg.port}`)
+          .join(', ')
+      : '';
   console.log(
-    `[trip-planner-backend] 已启动 -> http://localhost:${cfg.port} (AMAP_WEB_SERVICE_KEY: ${
+    `[trip-planner-backend] 已启动 -> 本机 http://localhost:${cfg.port}${
+      lanHint ? ` | 局域网 ${lanHint}` : ''
+    } (AMAP_WEB_SERVICE_KEY: ${
       isAmapReady(cfg) ? '已就绪' : '待配置'
     }, LLM_API_KEY: ${isLlmReady(cfg) ? `已就绪 [${cfg.llmModel}]` : '待配置'})`
   );

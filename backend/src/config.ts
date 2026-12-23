@@ -95,7 +95,7 @@ export function getConfig(): AppConfig {
       ? cacheRel
       : path.resolve(BACKEND_ROOT, cacheRel),
     jwtSecret: (process.env.JWT_SECRET || '').trim(),
-    llmTimeoutMs: envInt('LLM_TIMEOUT_MS', 60_000, 100, 600_000),
+    llmTimeoutMs: envInt('LLM_TIMEOUT_MS', 360_000, 100, 900_000),
     llmMaxRetries: envInt('LLM_MAX_RETRIES', 1, 0, 5),
     llmRetryBaseDelayMs: envInt('LLM_RETRY_BASE_DELAY_MS', 800, 0, 30_000),
     authRateLimitPerMin: envInt('AUTH_RATE_LIMIT_PER_MIN', 20, 1, 10_000),

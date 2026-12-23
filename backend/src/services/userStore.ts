@@ -7,6 +7,7 @@ import { BackendError } from '../utils/httpServer.ts';
 import type {
   AuthData,
   AuthUser,
+  ShareCreateData,
   TransportMode,
   TripPlan,
   TripRecord,
@@ -51,6 +52,14 @@ function ensureDb(): DatabaseSync {
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
     CREATE INDEX IF NOT EXISTS idx_trips_user ON trips(user_id, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS shared_trips (
+      code TEXT PRIMARY KEY,
+      content_hash TEXT NOT NULL,
+      plan_json TEXT NOT NULL,
+      created_by TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_shared_trips_hash ON shared_trips(content_hash);
   `);
   // 旧库迁移：已有 user_profiles 表补 custom_prefs 列
   try {
@@ -374,4 +383,86 @@ export function deleteTrip(userId: string, tripId: string): void {
   if (result.changes === 0) {
     throw new BackendError('INVALID_PARAMS', '行程不存在', 404);
   }
+}
+
+const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const MAX_SHARED_SNAPSHOTS = 5000;
+
+function generateShortCode(len = 8): string {
+  const bytes = crypto.randomBytes(len);
+  let code = '';
+  for (let i = 0; i < len; i++) {
+    code += BASE62_ALPHABET[bytes[i] % BASE62_ALPHABET.length];
+  }
+  return code;
+}
+
+/** 创建或复用 8 位只读分享短码（相同行程内容 SHA-256 自动去重复用短码） */
+export function createSharedTrip(
+  plan: TripPlan,
+  createdBy?: string | null
+): ShareCreateData {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.days)) {
+    throw new BackendError('INVALID_PARAMS', '分享的行程数据不合法', 400);
+  }
+  const database = ensureDb();
+  const serialized = JSON.stringify(plan);
+  const contentHash = crypto.createHash('sha256').update(serialized).digest('hex');
+
+  const existing = database
+    .prepare('SELECT code, created_at FROM shared_trips WHERE content_hash = ? LIMIT 1')
+    .get(contentHash) as { code: string; created_at: string } | undefined;
+  if (existing) {
+    return { code: existing.code, created_at: existing.created_at };
+  }
+
+  const createdAt = nowIso();
+  let code = generateShortCode(8);
+  for (let tries = 0; tries < 5; tries++) {
+    const collision = database
+      .prepare('SELECT code FROM shared_trips WHERE code = ?')
+      .get(code);
+    if (!collision) break;
+    code = generateShortCode(8);
+  }
+
+  database
+    .prepare(
+      'INSERT INTO shared_trips (code, content_hash, plan_json, created_by, created_at) VALUES (?, ?, ?, ?, ?)'
+    )
+    .run(code, contentHash, serialized, createdBy ?? null, createdAt);
+
+  try {
+    const countRow = database
+      .prepare('SELECT COUNT(*) as cnt FROM shared_trips')
+      .get() as { cnt: number } | undefined;
+    if (countRow && countRow.cnt > MAX_SHARED_SNAPSHOTS) {
+      database
+        .prepare(
+          `DELETE FROM shared_trips WHERE code IN (
+             SELECT code FROM shared_trips ORDER BY created_at ASC LIMIT ?
+           )`
+        )
+        .run(countRow.cnt - MAX_SHARED_SNAPSHOTS);
+    }
+  } catch {
+    // ignore cleanup failure
+  }
+
+  return { code, created_at: createdAt };
+}
+
+/** 按 8 位短码免登录读取只读行程快照 */
+export function getSharedTrip(code: string): TripPlan {
+  const clean = (code || '').trim();
+  if (!/^[0-9A-Za-z]{4,16}$/.test(clean)) {
+    throw new BackendError('INVALID_PARAMS', '分享短码格式无效', 400);
+  }
+  const row = ensureDb()
+    .prepare('SELECT plan_json FROM shared_trips WHERE code = ?')
+    .get(clean) as { plan_json: string } | undefined;
+  if (!row) {
+    throw new BackendError('INVALID_PARAMS', '分享链接不存在或已过期', 404);
+  }
+  return JSON.parse(row.plan_json) as TripPlan;
 }

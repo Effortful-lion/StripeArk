@@ -9,6 +9,29 @@
     height: 100%;
     margin: 0;
   }
+
+  /* 移动端表单输入字号保底 16px，彻底规避 iOS Safari / 微信内置浏览器点击输入框时页面强制自动放大 */
+  @media (max-width: 639px) {
+    input:not([type='checkbox']):not([type='radio']),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+}
+
+/* 隐藏横向胶囊条滚动条但保留丝滑触控滑动 */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* iOS 底部 Home Indicator 安全区留白 */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* 细滚动条样式 */

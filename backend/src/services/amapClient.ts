@@ -1043,6 +1043,13 @@ function mapRawPoiToItem(rawInput: unknown): POIItem | null {
     .find(Boolean);
 
   const rawType = cleanStr(raw.type);
+  if (
+    /(摄影冲印|房产中介|搬家公司|丧葬|驾校|汽车维修|维修站点|图文快印|公共厕所)/.test(
+      rawType
+    )
+  ) {
+    return null;
+  }
   const shortCategory = rawType ? rawType.split(';').slice(-1)[0] : '地点';
   const adname = cleanStr(raw.adname);
   const rawAddr = cleanStr(raw.address);
@@ -1931,7 +1938,8 @@ export async function planSingleLegRoute(
 /** [4] 多点顺序真实道路路径规划 */
 export async function calculateMultiPointRoute(
   req: RouteCalcRequest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { allowHubRelay?: boolean }
 ): Promise<RouteCalcData> {
   const validPts = (req.points ?? []).filter(isValidCoord);
   if (validPts.length < 2) {
@@ -1949,7 +1957,10 @@ export async function calculateMultiPointRoute(
         validPts[i + 1],
         req.mode || 'driving',
         req.city || '',
-        signal
+        signal,
+        opts?.allowHubRelay !== undefined
+          ? { allowHubRelay: opts.allowHubRelay }
+          : undefined
       );
       return {
         from_index: i,

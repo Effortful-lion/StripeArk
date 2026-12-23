@@ -13,10 +13,16 @@ import {
   getDayColor,
 } from '@/utils/format';
 import { buildAmapMarkerUri, estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+import {
+  getExploreCategoryConfig,
+  type ExploreCategoryKey,
+  type ExplorePoiEntry,
+} from '@/utils/mapExplore';
 
 export interface MapControllerCallbacks {
   onSelectStop: (stop: StopItem, dayIndex: number) => void;
   onInspectPoi: (poiId: string, stop: StopItem) => void;
+  onSelectExplorePoi?: (entry: ExplorePoiEntry | null) => void;
 }
 
 interface StopMarkerRecord {
@@ -43,6 +49,11 @@ export class MapController {
 
   private stopRecords = new Map<string, StopMarkerRecord>();
   private extraOverlays: Array<AMapMarkerInstance | AMapPolylineInstance> = [];
+  private exploreRecords = new Map<
+    string,
+    { marker: AMapMarkerInstance; entry: ExplorePoiEntry }
+  >();
+  private lastExploreKey = '';
 
   private lastPlanKey = '';
   private lastCameraKey = '';
@@ -72,6 +83,10 @@ export class MapController {
     this.infoWindow = new AMap.InfoWindow({
       offset: new AMap.Pixel(0, -34),
       closeWhenClickMap: true,
+    });
+
+    this.map.on('click', () => {
+      this.callbacks.onSelectExplorePoi?.(null);
     });
 
     this.bindPopupGlobalDelegate();
@@ -188,6 +203,7 @@ export class MapController {
 
     const showDayPrefix = activeDayIndex === 'all' && plan.days.length > 1;
     const placedPositions: Location[] = [];
+    const placedHotelKeys = new Set<string>();
     const batchOverlays: unknown[] = [];
 
     for (const day of visibleDays) {
@@ -196,17 +212,21 @@ export class MapController {
       this.buildDayPolylines(day, color.main, batchOverlays);
 
       if (day.hotel && isValidGcj02(day.hotel.location)) {
-        const hotelMarker = new this.AMap.Marker({
-          position: [day.hotel.location.lng, day.hotel.location.lat],
-          offset: new this.AMap.Pixel(-16, -32),
-          zIndex: 90,
-          title: day.hotel.name,
-          content: `<div style="display:flex;align-items:center;gap:4px;background:#0f172a;color:#fff;padding:4px 8px;border-radius:999px;font-size:11px;font-weight:600;box-shadow:0 4px 10px rgba(15,23,42,0.28);border:1.5px solid #fff;white-space:nowrap;">🏨 <span>${escapeHtml(
-            day.hotel.name.slice(0, 10)
-          )}</span></div>`,
-        });
-        this.extraOverlays.push(hotelMarker);
-        batchOverlays.push(hotelMarker);
+        const hotelDedupKey = `${day.hotel.name}::${day.hotel.location.lng.toFixed(4)},${day.hotel.location.lat.toFixed(4)}`;
+        if (!placedHotelKeys.has(hotelDedupKey)) {
+          placedHotelKeys.add(hotelDedupKey);
+          const hotelMarker = new this.AMap.Marker({
+            position: [day.hotel.location.lng, day.hotel.location.lat],
+            offset: new this.AMap.Pixel(-16, -32),
+            zIndex: 90,
+            title: day.hotel.name,
+            content: `<div style="display:flex;align-items:center;gap:4px;background:#0f172a;color:#fff;padding:4px 8px;border-radius:999px;font-size:11px;font-weight:600;box-shadow:0 4px 10px rgba(15,23,42,0.28);border:1.5px solid #fff;white-space:nowrap;">🏨 <span>${escapeHtml(
+              day.hotel.name.slice(0, 10)
+            )}</span></div>`,
+          });
+          this.extraOverlays.push(hotelMarker);
+          batchOverlays.push(hotelMarker);
+        }
       }
 
       day.stops.forEach((stop, idx) => {
@@ -217,8 +237,9 @@ export class MapController {
         ).length;
         placedPositions.push(stop.location);
 
-        const offsetX = -16 + overlapCount * 14;
-        const offsetY = -34 - overlapCount * 12;
+        const ringSlot = overlapCount % 4;
+        const offsetX = -16 + ringSlot * 12;
+        const offsetY = -34 - ringSlot * 10;
 
         const marker = new this.AMap.Marker({
           position: [stop.location.lng, stop.location.lat],
@@ -235,6 +256,7 @@ export class MapController {
         });
 
         marker.on('click', () => {
+          this.callbacks.onSelectExplorePoi?.(null);
           this.callbacks.onSelectStop(stop, day.day_index);
           this.openStopInfoWindow(stop, day, idx);
         });
@@ -541,10 +563,122 @@ export class MapController {
     this.isProgrammaticMove = false;
   }
 
+  /**
+   * 独立同步周边探索分类点位图层（景点 / 酒店 / 美食 / 购物）：
+   * 与主行程折线及 setFitView 完全解耦，开关分类或切换评分不重绘路线、不跳动地图视野
+   */
+  syncExplorePois(
+    entries: ExplorePoiEntry[],
+    activeExplorePoiId: string | null
+  ): void {
+    if (this.destroyed) return;
+    const validEntries = entries.filter(
+      (e) => e.poi.poi_id && isValidGcj02(e.poi.location)
+    );
+    const listSignature = validEntries
+      .map((e) => `${e.category}:${e.poi.poi_id}`)
+      .join('|');
+
+    if (listSignature !== this.lastExploreKey) {
+      this.lastExploreKey = listSignature;
+      this.clearExploreOverlays();
+      const batch: unknown[] = [];
+
+      for (const entry of validEntries) {
+        const isActive = entry.poi.poi_id === activeExplorePoiId;
+        const marker = new this.AMap.Marker({
+          position: [entry.poi.location.lng, entry.poi.location.lat],
+          offset: new this.AMap.Pixel(-15, -15),
+          zIndex: isActive ? 250 : 75,
+          title: entry.poi.name,
+          content: this.renderExplorePinHtml(entry, isActive),
+        });
+        marker.on('click', () => {
+          this.infoWindow.close();
+          this.isProgrammaticMove = true;
+          this.map.panTo([entry.poi.location.lng, entry.poi.location.lat]);
+          window.setTimeout(() => {
+            this.isProgrammaticMove = false;
+          }, 320);
+          this.callbacks.onSelectExplorePoi?.(entry);
+        });
+        this.exploreRecords.set(entry.poi.poi_id, { marker, entry });
+        batch.push(marker);
+      }
+
+      if (batch.length > 0) {
+        this.map.add(batch);
+      }
+      return;
+    }
+
+    // 点集未变时仅局部刷新高亮气泡样式
+    for (const [poiId, rec] of this.exploreRecords.entries()) {
+      const isActive = poiId === activeExplorePoiId;
+      rec.marker.setContent(this.renderExplorePinHtml(rec.entry, isActive));
+      rec.marker.setzIndex(isActive ? 250 : 75);
+    }
+  }
+
+  private clearExploreOverlays(): void {
+    if (this.exploreRecords.size === 0) return;
+    const markers = Array.from(this.exploreRecords.values()).map((r) => r.marker);
+    this.map.remove(markers);
+    this.exploreRecords.clear();
+  }
+
+  private renderExplorePinHtml(
+    entry: ExplorePoiEntry,
+    active: boolean
+  ): string {
+    const cfg = getExploreCategoryConfig(entry.category);
+    const iconSvg = this.getExploreCategorySvg(entry.category);
+    if (active) {
+      const ratingHtml =
+        entry.poi.rating !== undefined
+          ? `<span style="opacity:0.92;font-weight:600;">★${entry.poi.rating}</span>`
+          : '';
+      return `
+        <div style="display:inline-flex;align-items:center;gap:5px;background:${cfg.color};color:#fff;padding:4px 10px 4px 7px;border-radius:999px;border:2px solid #fff;font-size:12px;font-weight:700;white-space:nowrap;transform:scale(1.08);box-shadow:0 0 0 4px ${cfg.borderColor},0 8px 18px rgba(15,23,42,0.28);cursor:pointer;">
+          <span style="display:inline-flex;align-items:center;">${iconSvg}</span>
+          <span>${escapeHtml(entry.poi.name.slice(0, 10))}</span>
+          ${ratingHtml}
+        </div>
+      `;
+    }
+    return `
+      <div style="width:30px;height:30px;border-radius:999px;background:${cfg.color};color:#fff;border:2px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 9px rgba(15,23,42,0.26);cursor:pointer;transition:transform 0.12s ease;">
+        ${iconSvg}
+      </div>
+    `;
+  }
+
+  private getExploreCategorySvg(cat: ExploreCategoryKey): string {
+    if (cat === 'hotel') {
+      return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></svg>';
+    }
+    if (cat === 'food') {
+      return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>';
+    }
+    if (cat === 'shopping') {
+      return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>';
+    }
+    return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/></svg>';
+  }
+
+  /** 容器显隐或视口旋转切换后通知高德重算画布尺寸 */
+  resize(): void {
+    if (this.destroyed) return;
+    if (typeof this.map.resize === 'function') {
+      this.map.resize();
+    }
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.stopRoutePreview();
+    this.clearExploreOverlays();
     this.clearSceneOverlays();
     this.map.destroy();
   }

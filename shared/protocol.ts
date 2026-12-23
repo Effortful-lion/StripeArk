@@ -235,6 +235,10 @@ export interface TripPlan {
   overall_suggestions: string;
   budget: Budget;
   updated_at: string;
+  /** 待安排（心愿单暂存池）：用户暂存但尚未分配到具体某天的地点列表 */
+  unassigned_stops?: StopItem[];
+  /** 行程全局自由备注（总览视图可随时编辑） */
+  trip_notes?: string;
 }
 
 // ==================== 7 个接口入参与出参定义 ====================
@@ -394,4 +398,25 @@ export const USER_API_ENDPOINTS = {
   ME: '/api/auth/me',
   PROFILE: '/api/user/profile',
   TRIPS: '/api/trips',
+} as const;
+
+// ==================== 扩展协议：短链分享与 SSE 流式通道 v3 ====================
+
+export interface ShareCreateRequest {
+  plan: TripPlan;
+}
+
+export interface ShareCreateData {
+  code: string;
+  created_at: string;
+}
+
+export const SHARE_API_ENDPOINTS = {
+  CREATE: '/api/shares',
+  GET: (code: string) => `/api/shares/${encodeURIComponent(code)}`,
+} as const;
+
+export const STREAM_API_ENDPOINTS = {
+  TRIP_PLAN_STREAM: '/api/trip/plan/stream',
+  TRIP_CHAT_STREAM: '/api/trip/chat/stream',
 } as const;

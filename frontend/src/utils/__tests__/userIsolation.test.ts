@@ -65,7 +65,7 @@ describe('游客单次体验与多账号工作区物理隔离', () => {
           headers: { 'Content-Type': 'application/json' },
         });
 
-      if (url.endsWith('/api/trip/plan')) {
+      if (url.endsWith('/api/trip/plan') || url.endsWith('/api/trip/plan/stream')) {
         const reqBody = JSON.parse(String(init?.body || '{}')) as { city: string };
         if (!tokenUser) {
           if (guestIpUsed >= 1) {

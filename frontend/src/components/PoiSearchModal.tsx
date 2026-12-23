@@ -12,6 +12,9 @@ export const PoiSearchModal: React.FC = () => {
   const selectedStopId = useTripStore((s) => s.selectedStopId);
   const setAddingPoiForDayIndex = useTripStore((s) => s.setAddingPoiForDayIndex);
   const addStopFromPoi = useTripStore((s) => s.addStopFromPoi);
+  const addUnassignedStopFromPoi = useTripStore(
+    (s) => s.addUnassignedStopFromPoi
+  );
 
   const [keywords, setKeywords] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -88,15 +91,19 @@ export const PoiSearchModal: React.FC = () => {
   if (dayIndex === null || !tripPlan) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[85vh] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 no-print">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[88dvh] sm:max-h-[85vh] flex flex-col overflow-hidden pb-safe">
         <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              搜索高德真实地点加入 Day {dayIndex}（{tripPlan.city}）
+              {dayIndex === 'unassigned'
+                ? `搜索高德地点暂存至「待安排」（${tripPlan.city}）`
+                : `搜索高德真实地点加入 Day ${dayIndex}（${tripPlan.city}）`}
             </h3>
             <p className="text-[11px] text-slate-500">
-              加入后自动更新预算并调用 POST /api/map/route 重绘真实道路折线
+              {dayIndex === 'unassigned'
+                ? '先收藏进心愿单，之后可随时一键顺路分配到各天日程'
+                : '加入后自动顺路插入、更新预算并重绘真实道路折线'}
             </p>
           </div>
           <button
@@ -113,7 +120,7 @@ export const PoiSearchModal: React.FC = () => {
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
-              autoFocus
+              autoFocus={typeof window !== 'undefined' && window.innerWidth >= 640}
               value={keywords}
               onCompositionStart={() => {
                 isComposingRef.current = true;
@@ -231,18 +238,28 @@ export const PoiSearchModal: React.FC = () => {
 
                 <button
                   type="button"
-                  onClick={() =>
-                    addStopFromPoi(dayIndex, poi, {
-                      kind,
-                      mealType: kind === 'meal' ? mealType : undefined,
-                      cost: poi.cost ?? 0,
-                      visitDuration: kind === 'meal' ? 60 : 90,
-                    })
-                  }
+                  onClick={() => {
+                    if (dayIndex === 'unassigned') {
+                      addUnassignedStopFromPoi(poi, {
+                        kind,
+                        mealType: kind === 'meal' ? mealType : undefined,
+                        cost: poi.cost ?? 0,
+                        visitDuration: kind === 'meal' ? 60 : 90,
+                      });
+                    } else {
+                      addStopFromPoi(dayIndex, poi, {
+                        kind,
+                        mealType: kind === 'meal' ? mealType : undefined,
+                        cost: poi.cost ?? 0,
+                        visitDuration: kind === 'meal' ? 60 : 90,
+                        smartInsert: true,
+                      });
+                    }
+                  }}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0 transition"
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
-                  加入
+                  {dayIndex === 'unassigned' ? '暂存' : '顺路加入'}
                 </button>
               </div>
             ))}

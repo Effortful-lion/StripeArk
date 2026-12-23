@@ -13,7 +13,7 @@ import type {
 import {
   calculateRoute,
   checkHealth,
-  createTripPlan,
+  createTripPlanStream,
   getCityWeather,
 } from '@/services/api';
 import { ApiRequestError } from '@/services/http';
@@ -25,6 +25,10 @@ import {
 } from '@/services/auth';
 import { recalculateBudget } from '@/utils/budget';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+import {
+  optimizeDayStopsOrder,
+  pickBestDayForUnassignedStop,
+} from '@/utils/routeOptimizer';
 import { recomputeFrontendStopTimes } from '@/utils/stamina';
 
 const LEGACY_GLOBAL_STATE_KEY = 'trip_planner_v1_state';
@@ -310,17 +314,31 @@ export interface TripStoreState {
   toastNotice: string | null;
 
   undoStack: TripPlan[];
+  /** 工作台顶部三大视图 Tab：行程详情 / 周边灵感 / 费用与预约 */
+  workspaceTab: 'itinerary' | 'inspiration' | 'budget';
+  /** 行程详情内的子视图：按日细览 / 总览大纲 / 待安排心愿单 */
+  itinerarySubView: 'days' | 'overview' | 'unassigned';
+  /** 移动端（< lg）主视图与半屏联动地图抽屉档位：half(上图下表) / expanded(满屏列表) / map(全屏地图) */
+  mobileTab: 'itinerary' | 'map' | 'chat';
+  mobileSheetSnap: 'half' | 'expanded' | 'map';
+  /** 移动端悬浮「继续问 AI 调整线路」抽屉开关 */
+  isMobileChatOpen: boolean;
   isFormModalOpen: boolean;
   /** 一键复用历史行程时的表单预填参数；打开表单后消费一次即清空 */
   formPrefill: TripPlanRequest | null;
-  addingPoiForDayIndex: number | null;
+  addingPoiForDayIndex: number | 'unassigned' | null;
 
   // Actions
+  setWorkspaceTab: (tab: 'itinerary' | 'inspiration' | 'budget') => void;
+  setItinerarySubView: (view: 'days' | 'overview' | 'unassigned') => void;
+  setMobileTab: (tab: 'itinerary' | 'map' | 'chat') => void;
+  setMobileSheetSnap: (snap: 'half' | 'expanded' | 'map') => void;
+  setMobileChatOpen: (open: boolean) => void;
   setToastNotice: (msg: string | null) => void;
   setFormModalOpen: (open: boolean) => void;
   reusePlanAsForm: (planId: string) => void;
   setSavedDrawerOpen: (open: boolean) => void;
-  setAddingPoiForDayIndex: (dayIndex: number | null) => void;
+  setAddingPoiForDayIndex: (dayIndex: number | 'unassigned' | null) => void;
   setActiveDayIndex: (dayIndex: 'all' | number) => void;
   setSelectedStopId: (stopId: string | null) => void;
   setHoveredStopId: (stopId: string | null) => void;
@@ -352,8 +370,25 @@ export interface TripStoreState {
   addStopFromPoi: (
     dayIndex: number,
     poi: POIItem,
-    opts: { kind: StopKind; mealType?: MealType; cost: number; visitDuration: number }
+    opts: {
+      kind: StopKind;
+      mealType?: MealType;
+      cost: number;
+      visitDuration: number;
+      smartInsert?: boolean;
+    }
   ) => void;
+  setDayHotelFromPoi: (target: number | 'all', poi: POIItem, typeHint?: string) => void;
+  optimizeDayRouteOrder: (dayIndex: number) => void;
+  addUnassignedStopFromPoi: (
+    poi: POIItem,
+    opts?: { kind?: StopKind; mealType?: MealType; cost?: number; visitDuration?: number }
+  ) => void;
+  moveStopToUnassigned: (dayIndex: number, stopIndex: number) => void;
+  assignUnassignedStopToDay: (unassignedStopId: string, dayIndex: number) => void;
+  autoAssignAllUnassignedStops: () => void;
+  removeUnassignedStop: (unassignedStopId: string) => void;
+  updateTripNotes: (notes: string) => void;
   updateStopMeta: (
     dayIndex: number,
     stopId: string,
@@ -403,10 +438,29 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   toastNotice: null,
 
   undoStack: [],
+  workspaceTab: 'itinerary',
+  itinerarySubView: 'days',
+  mobileTab: 'itinerary',
+  mobileSheetSnap: 'half',
+  isMobileChatOpen: false,
   isFormModalOpen: !hasBootAuthToken && !initialGuestPlan,
   formPrefill: null,
   addingPoiForDayIndex: null,
 
+  setWorkspaceTab: (tab) => set({ workspaceTab: tab }),
+  setItinerarySubView: (view) => set({ itinerarySubView: view }),
+  setMobileTab: (tab) =>
+    set({
+      mobileTab: tab,
+      mobileSheetSnap: tab === 'map' ? 'map' : 'half',
+      isMobileChatOpen: tab === 'chat',
+    }),
+  setMobileSheetSnap: (snap) =>
+    set({
+      mobileSheetSnap: snap,
+      mobileTab: snap === 'map' ? 'map' : 'itinerary',
+    }),
+  setMobileChatOpen: (open) => set({ isMobileChatOpen: open }),
   setToastNotice: (msg) => set({ toastNotice: msg }),
   setFormModalOpen: (open) =>
     set({ isFormModalOpen: open, planError: null, planErrorCode: null }),
@@ -595,6 +649,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       undoStack: [],
       recalculatingDays: {},
       routeErrors: {},
+      workspaceTab: 'itinerary',
+      itinerarySubView: 'days',
+      mobileTab: 'itinerary',
+      mobileSheetSnap: 'half',
+      isMobileChatOpen: false,
       isSavedDrawerOpen: false,
       isFormModalOpen: false,
       toastNotice: `已切换至「${entry.title}」`,
@@ -738,6 +797,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       `正在按顺路原则规划每日真实道路路线与预算...`,
     ];
     let stageIdx = 0;
+    let receivedLiveSseStage = false;
     set({
       isGeneratingPlan: true,
       generatingStageLabel: stages[0],
@@ -746,12 +806,19 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     });
 
     const stageTimer = window.setInterval(() => {
+      if (receivedLiveSseStage) return;
       stageIdx = Math.min(stages.length - 1, stageIdx + 1);
       set({ generatingStageLabel: stages[stageIdx] });
     }, 2800);
 
     try {
-      const plan = await createTripPlan(req, controller.signal);
+      const plan = await createTripPlanStream(req, {
+        signal: controller.signal,
+        onStage: (stage) => {
+          receivedLiveSseStage = true;
+          set({ generatingStageLabel: stage });
+        },
+      });
       abortAllInFlightDayRoutes();
       const normalized: TripPlan = {
         ...plan,
@@ -775,6 +842,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         undoStack: [],
         recalculatingDays: {},
         routeErrors: {},
+        workspaceTab: 'itinerary',
+        itinerarySubView: 'days',
+        mobileTab: 'itinerary',
+        mobileSheetSnap: 'half',
+        isMobileChatOpen: false,
         isGeneratingPlan: false,
         isFormModalOpen: false,
         toastNotice: isGuest
@@ -929,6 +1001,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   addStopFromPoi: (dayIndex, poi, opts) => {
     const plan = get().tripPlan;
     if (!plan) return;
+    const existingDay = plan.days.find((d) => d.day_index === dayIndex);
+    if (!existingDay) return;
+    if (poi.poi_id && existingDay.stops.some((s) => s.poi_id === poi.poi_id)) {
+      set({ toastNotice: `「${poi.name}」已在第 ${dayIndex} 天行程中` });
+      return;
+    }
+
     const prevSnapshot = clonePlan(plan);
     const nextPlan = clonePlan(plan);
     const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex);
@@ -950,7 +1029,16 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       open_time: poi.open_time,
     };
 
-    nextDay.stops.push(newStop);
+    if (opts.smartInsert) {
+      nextDay.stops = recomputeFrontendStopTimes(
+        insertStopAtMinDetour(nextDay.stops, newStop),
+        [],
+        nextDay.date,
+        nextDay.pace ?? 'balanced'
+      );
+    } else {
+      nextDay.stops.push(newStop);
+    }
     nextDay.route_segments = [];
     nextPlan.budget = recalculateBudget(nextPlan.days);
     nextPlan.updated_at = new Date().toISOString();
@@ -969,9 +1057,330 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       selectedStopId: newStop.id,
       addingPoiForDayIndex: null,
       undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
-      toastNotice: `已将「${poi.name}」加入第 ${dayIndex} 天`,
+      toastNotice: opts.smartInsert
+        ? `已顺路将「${poi.name}」插入第 ${dayIndex} 天并重算路线`
+        : `已将「${poi.name}」加入第 ${dayIndex} 天`,
     });
     void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+  },
+
+  setDayHotelFromPoi: (target, poi, typeHint) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const estPrice =
+      poi.cost !== undefined && poi.cost >= 80 ? Math.round(poi.cost) : 350;
+
+    let changedCount = 0;
+    for (const day of nextPlan.days) {
+      if (target === 'all' || day.day_index === target) {
+        day.hotel = {
+          poi_id: poi.poi_id,
+          name: poi.name,
+          address: poi.address,
+          location: poi.location,
+          price_per_night: estPrice,
+          rating: poi.rating,
+          image_url: poi.image_url,
+          type: typeHint || poi.category || day.hotel?.type || '精选住宿',
+        };
+        changedCount += 1;
+      }
+    }
+    if (changedCount === 0) return;
+
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice:
+        target === 'all'
+          ? `已将全程 ${changedCount} 晚住宿更换为「${poi.name}」`
+          : `已将 Day ${target} 住宿更换为「${poi.name}」`,
+    });
+  },
+
+  optimizeDayRouteOrder: (dayIndex) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const day = plan.days.find((d) => d.day_index === dayIndex);
+    if (!day || day.stops.length <= 1) {
+      set({ toastNotice: `Day ${dayIndex} 站点数不足，无需顺路重排` });
+      return;
+    }
+    const { stops: reordered, savedMeters, changed } = optimizeDayStopsOrder(
+      day.stops,
+      day.hotel?.location
+    );
+    if (!changed) {
+      set({
+        toastNotice: `Day ${dayIndex} 当前站点顺序已是顺路最优，无需调整`,
+      });
+      return;
+    }
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex)!;
+    nextDay.stops = recomputeFrontendStopTimes(
+      reordered,
+      [],
+      nextDay.date,
+      nextDay.pace ?? 'balanced'
+    );
+    nextDay.route_segments = [];
+    nextPlan.updated_at = new Date().toISOString();
+
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
+    const savedNote =
+      savedMeters >= 200 ? `（预计少绕路 ${(savedMeters / 1000).toFixed(1)} km）` : '';
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      activeDayIndex: dayIndex,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `Day ${dayIndex} 已完成顺路优化并正在重绘真实道路折线${savedNote}`,
+    });
+    void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+  },
+
+  addUnassignedStopFromPoi: (poi, opts) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const existingUnassigned = plan.unassigned_stops ?? [];
+    if (
+      poi.poi_id &&
+      (existingUnassigned.some((u) => u.poi_id === poi.poi_id) ||
+        plan.days.some((d) => d.stops.some((s) => s.poi_id === poi.poi_id)))
+    ) {
+      set({ toastNotice: `「${poi.name}」已在行程或待安排心愿单中` });
+      return;
+    }
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const kind: StopKind = opts?.kind ?? 'attraction';
+    const newStop: StopItem = {
+      id: `wish_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      poi_id: poi.poi_id,
+      kind,
+      meal_type: kind === 'meal' ? opts?.mealType ?? 'lunch' : undefined,
+      name: poi.name,
+      address: poi.address,
+      location: poi.location,
+      visit_duration: Math.max(15, opts?.visitDuration ?? (kind === 'meal' ? 60 : 90)),
+      cost: Math.max(0, opts?.cost ?? (poi.cost ? Math.round(poi.cost) : 0)),
+      rating: poi.rating,
+      image_url: poi.image_url,
+      description: poi.category ? `${poi.category} · 待安排备选地点` : '待安排备选地点',
+      open_time: poi.open_time,
+    };
+
+    nextPlan.unassigned_stops = [...(nextPlan.unassigned_stops ?? []), newStop];
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      addingPoiForDayIndex: null,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `已将「${poi.name}」暂存至「待安排」心愿单`,
+    });
+  },
+
+  moveStopToUnassigned: (dayIndex, stopIndex) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const day = plan.days.find((d) => d.day_index === dayIndex);
+    if (!day || stopIndex < 0 || stopIndex >= day.stops.length) return;
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex)!;
+    const [moved] = nextDay.stops.splice(stopIndex, 1);
+    nextDay.route_segments = [];
+    nextPlan.unassigned_stops = [...(nextPlan.unassigned_stops ?? []), moved];
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `已将「${moved.name}」移入「待安排」暂存池`,
+    });
+    void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+  },
+
+  assignUnassignedStopToDay: (unassignedStopId, dayIndex) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const pool = plan.unassigned_stops ?? [];
+    const item = pool.find((u) => u.id === unassignedStopId);
+    if (!item) return;
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const nextDay = nextPlan.days.find((d) => d.day_index === dayIndex);
+    if (!nextDay) return;
+
+    const assigned: StopItem = {
+      ...cloneStops([item])[0],
+      id: `d${dayIndex}_w_${Date.now().toString(36).slice(-4)}`,
+    };
+    nextDay.stops = recomputeFrontendStopTimes(
+      insertStopAtMinDetour(nextDay.stops, assigned),
+      [],
+      nextDay.date,
+      nextDay.pace ?? 'balanced'
+    );
+    nextDay.route_segments = [];
+    nextPlan.unassigned_stops = (nextPlan.unassigned_stops ?? []).filter(
+      (u) => u.id !== unassignedStopId
+    );
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      activeDayIndex: dayIndex,
+      itinerarySubView: 'days',
+      selectedStopId: assigned.id,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `已将「${item.name}」顺路排入第 ${dayIndex} 天`,
+    });
+    void get().recalculateDayRoute(dayIndex, { preserveSegmentsOnError: false });
+  },
+
+  autoAssignAllUnassignedStops: () => {
+    const plan = get().tripPlan;
+    const pool = plan?.unassigned_stops ?? [];
+    if (!plan || pool.length === 0) return;
+
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    const dirtyDayIndices = new Set<number>();
+
+    pool.forEach((item, idx) => {
+      const targetDayIdx = pickBestDayForUnassignedStop(nextPlan, item);
+      const targetDay = nextPlan.days.find((d) => d.day_index === targetDayIdx);
+      if (!targetDay) return;
+      const assigned: StopItem = {
+        ...cloneStops([item])[0],
+        id: `d${targetDayIdx}_aw${idx + 1}_${Date.now().toString(36).slice(-3)}`,
+      };
+      targetDay.stops = insertStopAtMinDetour(targetDay.stops, assigned);
+      dirtyDayIndices.add(targetDayIdx);
+    });
+
+    for (const dIdx of dirtyDayIndices) {
+      const d = nextPlan.days.find((x) => x.day_index === dIdx);
+      if (d) {
+        const opt = optimizeDayStopsOrder(d.stops, d.hotel?.location);
+        d.stops = recomputeFrontendStopTimes(
+          opt.changed ? opt.stops : d.stops,
+          [],
+          d.date,
+          d.pace ?? 'balanced'
+        );
+        d.route_segments = [];
+      }
+    }
+
+    nextPlan.unassigned_stops = [];
+    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.updated_at = new Date().toISOString();
+
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId,
+      undefined,
+      false
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      activeDayIndex: 'all',
+      itinerarySubView: 'days',
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `已将 ${pool.length} 个待安排地点按最近片区顺路分配至日程并重算路线`,
+    });
+
+    for (const dIdx of dirtyDayIndices) {
+      void get().recalculateDayRoute(dIdx, { preserveSegmentsOnError: false });
+    }
+  },
+
+  removeUnassignedStop: (unassignedStopId) => {
+    const plan = get().tripPlan;
+    if (!plan || !plan.unassigned_stops) return;
+    const target = plan.unassigned_stops.find((u) => u.id === unassignedStopId);
+    if (!target) return;
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    nextPlan.unassigned_stops = (nextPlan.unassigned_stops ?? []).filter(
+      (u) => u.id !== unassignedStopId
+    );
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: `已从待安排中移除「${target.name}」`,
+    });
+  },
+
+  updateTripNotes: (notes) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const nextPlan = clonePlan(plan);
+    nextPlan.trip_notes = notes;
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    set({ tripPlan: nextPlan, savedPlans: nextSaved });
   },
 
   updateStopMeta: (dayIndex, stopId, patch) => {

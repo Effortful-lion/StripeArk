@@ -140,6 +140,8 @@ export const tripPlanSchema = z
     overall_suggestions: z.string().max(60000),
     budget: budgetSchema,
     updated_at: z.string().min(1).max(60),
+    unassigned_stops: z.array(stopItemSchema).max(60).optional(),
+    trip_notes: z.string().max(10000).optional(),
   })
   .passthrough();
 
@@ -209,6 +211,10 @@ export const profileUpdateSchema = z.object({
 export const tripSaveRequestSchema = z.object({
   plan: tripPlanSchema,
   title: z.string().trim().max(100).optional(),
+});
+
+export const shareCreateRequestSchema = z.object({
+  plan: tripPlanSchema,
 });
 
 /**
