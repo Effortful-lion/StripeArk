@@ -1,0 +1,132 @@
+name: CI / Deploy
+
+on:
+  push:
+    branches: [main, deploy]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: stripeark-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  ci:
+    name: Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Shell syntax check
+        run: |
+          for f in deploy/server/*.sh; do bash -n "$f"; done
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Backend typecheck & test
+        working-directory: backend
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Frontend typecheck & test
+        working-directory: frontend
+        env:
+          VITE_AMAP_JS_KEY: ${{ secrets.VITE_AMAP_JS_KEY }}
+          VITE_AMAP_SECURITY_CODE: ${{ secrets.VITE_AMAP_SECURITY_CODE }}
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          VITE_AMAP_JS_KEY: ${{ secrets.VITE_AMAP_JS_KEY }}
+          VITE_AMAP_SECURITY_CODE: ${{ secrets.VITE_AMAP_SECURITY_CODE }}
+        run: npm run build
+
+      - name: Validate build artifacts
+        run: |
+          test -f frontend/dist/index.html
+          if [ -z "${{ secrets.VITE_AMAP_JS_KEY }}" ]; then
+            echo "::error::缺少仓库 Secret VITE_AMAP_JS_KEY，构建出的前端将无法加载高德地图"
+            exit 1
+          fi
+
+      - name: Package release bundle
+        run: |
+          tar -czf "stripeark-release-${GITHUB_SHA}.tgz" \
+            backend/src backend/package.json backend/package-lock.json backend/tsconfig.json \
+            shared frontend/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: stripeark-release-${{ github.sha }}.tgz
+          retention-days: 7
+
+  deploy:
+    name: Deploy to 43.134.28.181
+    needs: ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/deploy')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::error::缺少 DEPLOY_SSH_KEY 或 DEPLOY_KNOWN_HOSTS Secret"
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Upload release bundle
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          PORT="${DEPLOY_PORT:-22}"
+          BUNDLE="stripeark-release-${GITHUB_SHA}.tgz"
+          scp -P "$PORT" -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
+            "$BUNDLE" "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/${BUNDLE}"
+
+      - name: Run remote deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          PORT="${DEPLOY_PORT:-22}"
+          BUNDLE="stripeark-release-${GITHUB_SHA}.tgz"
+          ssh -p "$PORT" -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "bash /opt/stripeark/bin/deploy.sh /tmp/${BUNDLE} ${GITHUB_SHA}"
