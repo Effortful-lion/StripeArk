@@ -64,6 +64,11 @@ export const FlightSearchPanel: React.FC<{ plan: TripPlan }> = ({ plan }) => {
   );
 
   // 切入「飞机」子页签时，若行程已填出发城市则自动查一次
+  const executeSearchRef = useRef(executeSearch);
+  useEffect(() => {
+    executeSearchRef.current = executeSearch;
+  }, [executeSearch]);
+
   const autoSearchedKeyRef = useRef<string>('');
   useEffect(() => {
     const cleanHome = (plan.origin_city ?? '').trim();
@@ -71,8 +76,14 @@ export const FlightSearchPanel: React.FC<{ plan: TripPlan }> = ({ plan }) => {
     const autoKey = `${plan.plan_id}::${cleanHome}::${plan.city}`;
     if (autoSearchedKeyRef.current === autoKey) return;
     autoSearchedKeyRef.current = autoKey;
-    void executeSearch(cleanHome);
-  }, [executeSearch, plan.city, plan.origin_city, plan.plan_id]);
+    void executeSearchRef.current(cleanHome);
+
+    // StrictMode 会模拟卸载再挂载并中断首次请求；重置标记让重新挂载时补发查询，
+    // 否则请求被 abort 后既无新请求也无 setLoading(false)，界面会永久转圈。
+    return () => {
+      autoSearchedKeyRef.current = '';
+    };
+  }, [plan.city, plan.origin_city, plan.plan_id]);
 
   useEffect(() => {
     return () => {

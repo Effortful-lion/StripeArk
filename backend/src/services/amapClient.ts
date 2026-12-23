@@ -1199,6 +1199,61 @@ export async function searchAmapPois(
   return items;
 }
 
+/** [5.1] 按城市名检索机场 */
+export interface AmapAirportCandidate {
+  name: string;
+  address: string;
+  location: { lng: number; lat: number };
+}
+
+/**
+ * 机场检索必须用「城市名」而不是区级 adcode：
+ * 高德对 310100 这类区级 adcode + citylimit 会退化为全国检索（上海会返回北京机场）。
+ */
+export async function searchAmapAirports(
+  cityName: string,
+  signal?: AbortSignal
+): Promise<AmapAirportCandidate[]> {
+  const cleanCity = cityName.trim();
+  if (!cleanCity) return [];
+
+  const cacheKey = `airport:v1:${cleanCity}`;
+  const cached = getCachedJson<AmapAirportCandidate[]>(cacheKey);
+  if (cached) return cached;
+
+  const rawRes = await callAmapRest<{ pois?: unknown }>(
+    '/place/text',
+    {
+      keywords: '机场',
+      city: cleanCity,
+      citylimit: 'true',
+      offset: 10,
+      page: 1,
+      extensions: 'all',
+    },
+    signal
+  );
+
+  const candidates = cleanArr(rawRes.pois)
+    .map(mapRawPoiToItem)
+    .filter((item): item is POIItem => item !== null)
+    .filter(
+      (item) =>
+        isValidCoord(item.location) &&
+        (item.category.includes('机场') || item.name.includes('机场'))
+    )
+    .map((item) => ({
+      name: item.name,
+      address: item.address,
+      location: item.location,
+    }));
+
+  if (candidates.length > 0) {
+    setCachedJson(cacheKey, candidates, TTL_POI);
+  }
+  return candidates;
+}
+
 /** [6] 查询单个高德 POI 详情 */
 export async function getAmapPoiDetail(
   poiId: string,

@@ -57,8 +57,12 @@ function installAmapMock(): void {
     }
 
     if (parsed.pathname.endsWith('/place/text')) {
-      const city = parsed.searchParams.get('city') ?? '';
-      const airport = MOCK_AIRPORTS[city];
+      // 机场检索按城市名限定（区级 adcode 会退化为全国检索）
+      const rawCity = parsed.searchParams.get('city') ?? '';
+      const city = rawCity.replace(/(市|城区)$/u, '');
+      const cityAdcode =
+        city === '北京' ? '110000' : city === '上海' ? '310000' : rawCity;
+      const airport = MOCK_AIRPORTS[cityAdcode];
       return jsonResponse({
         status: '1',
         pois: airport
@@ -68,8 +72,8 @@ function installAmapMock(): void {
                 name: airport.name,
                 type: '交通设施服务;机场;机场',
                 location: airport.location,
-                adname: city === '110000' ? '朝阳区' : '长宁区',
-                cityname: city === '110000' ? '北京市' : '上海市',
+                adname: cityAdcode === '110000' ? '朝阳区' : '长宁区',
+                cityname: cityAdcode === '110000' ? '北京市' : '上海市',
               },
             ]
           : [],

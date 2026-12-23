@@ -120,4 +120,34 @@ describe('FlightSearchPanel 跨城航班外部查询面板', () => {
     // 面板不得出现任何票价金额
     expect(document.body.textContent ?? '').not.toContain('¥');
   });
+
+  it('StrictMode 双挂载下自动查询被 abort 后仍会重新发起，不会永久转圈', async () => {
+    const mocked = vi.mocked(searchFlights);
+    mocked.mockImplementation(
+      (_query, signal) =>
+        new Promise<FlightSearchData>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(FLIGHT_RESULT), 5);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          });
+        })
+    );
+
+    render(
+      React.createElement(
+        React.StrictMode,
+        null,
+        React.createElement(FlightSearchPanel, { plan: makePlan() })
+      )
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('北京首都国际机场')).not.toBeNull();
+      },
+      { timeout: 2000 }
+    );
+    expect(screen.queryByText(/正在解析/)).toBeNull();
+  });
 });
