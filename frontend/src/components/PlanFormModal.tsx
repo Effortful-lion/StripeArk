@@ -78,6 +78,7 @@ export const PlanFormModal: React.FC = () => {
       ? tripPlan.start_date
       : today;
   const [city, setCity] = useState(tripPlan?.city || '泉州');
+  const [originCity, setOriginCity] = useState(tripPlan?.origin_city || '');
   const [startDate, setStartDate] = useState(initialStart);
   const [travelDays, setTravelDays] = useState(initialDays);
   const [endDate, setEndDate] = useState(
@@ -107,6 +108,7 @@ export const PlanFormModal: React.FC = () => {
       // 一键复用历史行程：优先使用预填参数
       if (formPrefill) {
         setCity(formPrefill.city);
+        setOriginCity(formPrefill.origin_city || '');
         setStartDate(formPrefill.start_date);
         setTravelDays(formPrefill.travel_days);
         setEndDate(formPrefill.end_date);
@@ -203,6 +205,7 @@ export const PlanFormModal: React.FC = () => {
       preferences,
       free_text_input: freeText.trim() || undefined,
       pace,
+      origin_city: originCity.trim() || undefined,
     };
 
     const ok = await generatePlan(payload);
@@ -325,6 +328,21 @@ export const PlanFormModal: React.FC = () => {
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* 可选：出发城市（关联跨城高铁/火车查询） */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              出发城市（选填，用于一键查询跨城高铁 / 火车车次与票价）
+            </label>
+            <input
+              type="text"
+              disabled={isGenerating}
+              value={originCity}
+              onChange={(e) => setOriginCity(e.target.value)}
+              placeholder="例如：北京、上海、深圳（选填，生成后也可随时切换出发地）"
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-slate-100"
+            />
           </div>
 
           {/* 日期与天数双向联动（手机端 2 列折行防日期控件截断，桌面端 3 列并排） */}

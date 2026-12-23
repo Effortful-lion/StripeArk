@@ -103,6 +103,27 @@ S|ref_18|meal|lunch|60|45|钟楼旁百年老字号牛羊肉泡馍
     expect(parsed?.days?.[1].stops?.[1].meal_type).toBe('dinner');
   });
 
+  it('parseCompactPlanSubmission 支持 >=5 天长行程的一天一行超紧凑格式且不误切描述内的中文逗号', () => {
+    const singleLineDays = `
+TIP|📌 预约避坑：拙政园与苏州博物馆提前7天公众号抢票
+D1|平江古城与拙政园经典园林|ref_60|ref_1:四大名园之首，山水长廊一步一景,ref_18:百年苏帮松鼠桂鱼，外酥里嫩,ref_3:假山王国奇石迷宫
+D2|虎丘山塘街运河夜游|ref_60|ref_5:吴中第一名胜千年斜塔，ref_22：七里山塘生煎配蟹黄面
+    `;
+    const parsed = parseCompactPlanSubmission(singleLineDays);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.days).toHaveLength(2);
+    expect(parsed?.days?.[0].hotel_ref_id).toBe('ref_60');
+    expect(parsed?.days?.[0].stops).toEqual([
+      { ref_id: 'ref_1', description: '四大名园之首，山水长廊一步一景' },
+      { ref_id: 'ref_18', description: '百年苏帮松鼠桂鱼，外酥里嫩' },
+      { ref_id: 'ref_3', description: '假山王国奇石迷宫' },
+    ]);
+    expect(parsed?.days?.[1].stops).toEqual([
+      { ref_id: 'ref_5', description: '吴中第一名胜千年斜塔' },
+      { ref_id: 'ref_22', description: '七里山塘生煎配蟹黄面' },
+    ]);
+  });
+
   it('extractStreamVisibleProse 在逐字流式累积中零闪烁过滤 <think>、<tool_call> 与裸 JSON', () => {
     const streamTokens = [
       '<',
@@ -151,8 +172,14 @@ S|ref_18|meal|lunch|60|45|钟楼旁百年老字号牛羊肉泡馍
 
     const encoder = new TextEncoder();
     vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
-      const reqJson = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
+      const reqJson = JSON.parse(String(init?.body || '{}')) as {
+        stream?: boolean;
+        reasoning_effort?: string;
+        think?: boolean;
+      };
       expect(reqJson.stream).toBe(true);
+      expect(reqJson.reasoning_effort).toBe('none');
+      expect(reqJson.think).toBe(false);
 
       const stream = new ReadableStream<Uint8Array>({
         start(ctrl) {

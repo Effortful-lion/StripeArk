@@ -1,4 +1,11 @@
-import type { Budget, DayPlan, RouteSegment, TransportMode } from '@/types/protocol';
+import type {
+  Budget,
+  DayPlan,
+  RouteSegment,
+  SelectedTrainTicket,
+  TransportMode,
+  TripPlan,
+} from '@/types/protocol';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
 
 function estimateModeMetersCost(mode: TransportMode, meters: number): number {
@@ -60,10 +67,32 @@ function estimateDayTransportCost(day: DayPlan): number {
   return approxSum;
 }
 
+export function sumIntercityTicketCost(tickets?: {
+  outbound?: SelectedTrainTicket | null;
+  return?: SelectedTrainTicket | null;
+}): number {
+  if (!tickets) return 0;
+  const outCost =
+    tickets.outbound && Number.isFinite(tickets.outbound.seat_cost)
+      ? Math.max(0, Math.round(tickets.outbound.seat_cost * 10) / 10)
+      : 0;
+  const retCost =
+    tickets.return && Number.isFinite(tickets.return.seat_cost)
+      ? Math.max(0, Math.round(tickets.return.seat_cost * 10) / 10)
+      : 0;
+  return Math.round(outCost + retCost);
+}
+
 /**
- * 边界 #15：本地预算一致性纯函数重算（与后端 computeAuthoritativeBudget 严格对齐，支持枢纽联程分段计费）
+ * 边界 #15：本地预算一致性纯函数重算（与后端 computeAuthoritativeBudget 严格对齐，支持枢纽联程分段计费与跨城火车票计入总预算）
  */
-export function recalculateBudget(days: DayPlan[]): Budget {
+export function recalculateBudget(
+  days: DayPlan[],
+  intercityTickets?: {
+    outbound?: SelectedTrainTicket | null;
+    return?: SelectedTrainTicket | null;
+  }
+): Budget {
   let totalAttractions = 0;
   let totalMeals = 0;
   let totalHotels = 0;
@@ -90,11 +119,31 @@ export function recalculateBudget(days: DayPlan[]): Budget {
     estimatedTransport += estimateDayTransportCost(day);
   }
 
+  const intercityTotal = sumIntercityTicketCost(intercityTickets);
+
   return {
     total_attractions: totalAttractions,
     total_hotels: totalHotels,
     total_meals: totalMeals,
     total_transportation: estimatedTransport,
-    total: totalAttractions + totalHotels + totalMeals + estimatedTransport,
+    ...(intercityTotal > 0 ? { total_intercity: intercityTotal } : {}),
+    total:
+      totalAttractions +
+      totalHotels +
+      totalMeals +
+      estimatedTransport +
+      intercityTotal,
   };
+}
+
+export function recalculatePlanBudget(
+  plan: Pick<
+    TripPlan,
+    'days' | 'selected_outbound_train' | 'selected_return_train'
+  >
+): Budget {
+  return recalculateBudget(plan.days, {
+    outbound: plan.selected_outbound_train,
+    return: plan.selected_return_train,
+  });
 }

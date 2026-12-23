@@ -218,10 +218,23 @@ export async function requestSseStream<T>(
   const onExternalAbort = () => controller.abort();
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const timer = window.setTimeout(() => {
+  // 双层看门狗：只要后端仍在持续推送 stage/delta/ping 数据帧就刷新空闲定时器，杜绝正在算路最后几天时被死板墙钟误杀
+  const idleBudgetMs = Math.min(timeoutMs, 180_000);
+  const hardCeilingMs = Math.max(timeoutMs, 540_000);
+  let idleTimer = 0;
+  const resetIdleTimer = () => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleBudgetMs);
+  };
+  resetIdleTimer();
+
+  const hardCeilingTimer = window.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, hardCeilingMs);
 
   const bearerHeader = getBearerHeader(options.headers);
 
@@ -237,6 +250,7 @@ export async function requestSseStream<T>(
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
+    resetIdleTimer();
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
@@ -330,6 +344,7 @@ export async function requestSseStream<T>(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      resetIdleTimer();
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
       let sepIdx = buffer.indexOf('\n\n');
@@ -371,7 +386,8 @@ export async function requestSseStream<T>(
     const msg = err instanceof Error ? err.message : '网络连接异常，请确认后端服务已启动';
     throw new ApiRequestError(msg, { code: 'INTERNAL_ERROR' });
   } finally {
-    window.clearTimeout(timer);
+    window.clearTimeout(idleTimer);
+    window.clearTimeout(hardCeilingTimer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

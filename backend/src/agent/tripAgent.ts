@@ -27,6 +27,7 @@ import {
   type LlmChatMessage,
   type LlmToolSpec,
 } from '../services/llmClient.ts';
+import { searchIntercityTrains } from '../services/trainSearch.ts';
 import { isValidCoord } from '../utils/amapNormalize.ts';
 import { BackendError } from '../utils/httpServer.ts';
 import {
@@ -39,8 +40,25 @@ import {
   haversineMeters,
   optimizeDayStopsIfDetour,
 } from '../utils/tspOptimizer.ts';
+import {
+  checkInputGuardrail,
+  enforceAllowedDayMutations,
+  isToolAllowedForSkill,
+  sanitizeAssistantOutput,
+  sanitizeUntrustedPoiText,
+} from './guardrails.ts';
+import { routeChatSkill } from './skillRouter.ts';
+import { buildAnswerQaMessages } from './skills/answerQaSkill.ts';
+import {
+  buildEditItineraryMessages,
+  EDIT_ITINERARY_SKILL_SPEC,
+  type RegisteredDayOutline,
+} from './skills/editItinerarySkill.ts';
+import { buildExplainChangeMessages } from './skills/explainChangeSkill.ts';
+import { buildIntercityTransportMessages } from './skills/intercityTransportSkill.ts';
+import { buildPlanTripPrompts } from './skills/planTripSkill.ts';
 
-interface DraftStopInput {
+export interface DraftStopInput {
   ref_id?: string;
   name?: string;
   kind?: StopKind;
@@ -51,7 +69,7 @@ interface DraftStopInput {
   description?: string;
 }
 
-interface DraftDayInput {
+export interface DraftDayInput {
   day_index?: number;
   description?: string;
   transportation?: TransportMode;
@@ -80,7 +98,7 @@ function toHttpsImageUrl(url?: string): string | undefined {
 /**
  * 边界 #8：短 ID 候选地点注册表，物理阻断大模型直接生成或篡改经纬度
  */
-class CandidateRegistry {
+export class CandidateRegistry {
   private seq = 0;
   private readonly byRef = new Map<string, POIItem>();
   private readonly poiIdToRef = new Map<string, string>();
@@ -145,6 +163,16 @@ class CandidateRegistry {
     return Array.from(this.byRef.entries()).map(([ref, poi]) => ({ ref, poi }));
   }
 
+  buildRefNameMap(): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const [ref, poi] of this.byRef.entries()) {
+      const safeName = sanitizeUntrustedPoiText(poi.name, 40);
+      map.set(ref, safeName);
+      map.set(ref.toLowerCase(), safeName);
+    }
+    return map;
+  }
+
   formatCatalogLines(refs?: string[], maxItems?: number, compact = false): string {
     let list = refs
       ? refs
@@ -168,17 +196,22 @@ class CandidateRegistry {
 
     return list
       .map(({ ref, poi }) => {
+        const safeName = sanitizeUntrustedPoiText(poi.name, 32);
+        const safeCategory = sanitizeUntrustedPoiText(poi.category, 20);
+        const safeAddr = sanitizeUntrustedPoiText(
+          poi.address || '',
+          compact ? 14 : 36
+        );
         const ratingStr = poi.rating ? `★${poi.rating}` : '';
         const costStr = poi.cost !== undefined ? `¥${poi.cost}` : '';
-        const openStr = poi.open_time ? poi.open_time.slice(0, 16) : '';
+        const openStr = poi.open_time
+          ? sanitizeUntrustedPoiText(poi.open_time, 16)
+          : '';
         const envStr = isIndoorPoi(poi.name, poi.category) ? '室' : '';
-        const addrStr = compact
-          ? (poi.address || '').slice(0, 14)
-          : poi.address;
         const areaHint = compact
           ? `(${poi.location.lng.toFixed(1)},${poi.location.lat.toFixed(1)})`
           : `(${poi.location.lng.toFixed(2)},${poi.location.lat.toFixed(2)})`;
-        return `${ref}|${poi.name}|${poi.category}|${addrStr}|${[
+        return `${ref}|${safeName}|${safeCategory}|${safeAddr}|${[
           ratingStr,
           costStr,
           openStr,
@@ -244,16 +277,6 @@ function sanitizePace(raw?: string, fallback: TripPace = 'balanced'): TripPace {
     return raw;
   }
   return fallback;
-}
-
-function describePacePromptRule(pace: TripPace): string {
-  if (pace === 'relaxed') {
-    return '松弛漫游档（relaxed）：每日 09:30 出发，严格控制在 2 个核心高分景点 + 1~2 顿地道正餐，单站留足时间不赶路';
-  }
-  if (pace === 'intensive') {
-    return '特种兵高密打卡档（intensive）：每日 08:00 早起出发，安排 4~5 个顺路精华景点 + 1~2 顿特色美食/小吃穿插';
-  }
-  return '舒适均衡档（balanced）：每日 09:00 出发，安排 3 个经典景点 + 1~2 顿地道餐饮穿插，劳逸结合';
 }
 
 function detectDayWeatherAlert(w?: WeatherInfo): string | undefined {
@@ -676,7 +699,36 @@ async function materializeDaysFromSubmission(params: {
       seenPoiInDay.add(poi.poi_id);
       usedPoiAcrossTrip.add(poi.poi_id);
 
-      const kind: StopKind = ds.kind === 'meal' ? 'meal' : 'attraction';
+      const kind: StopKind =
+        ds.kind === 'meal' || ds.kind === 'attraction'
+          ? ds.kind
+          : isMealCategory(poi.category)
+            ? 'meal'
+            : 'attraction';
+      const mealsSoFar = resolvedStops.filter((s) => s.kind === 'meal').length;
+      const isSnackPoi = /(小吃|甜品|咖啡|茶馆|饮品|奶茶|糕点|烘焙)/.test(
+        `${poi.category} ${poi.name}`
+      );
+      const inferredMealType: MealType =
+        sanitizeMealType(ds.meal_type) ??
+        (isSnackPoi && mealsSoFar >= 1
+          ? 'snack'
+          : mealsSoFar === 0
+            ? 'lunch'
+            : mealsSoFar === 1
+              ? 'dinner'
+              : 'snack');
+      const defaultVisitMins =
+        kind === 'meal'
+          ? inferredMealType === 'snack'
+            ? 45
+            : 65
+          : /(博物|森林公园|动物园|植物园|乐园|度假区|古镇|风景区)/.test(
+                `${poi.name} ${poi.category}`
+              )
+            ? 120
+            : 90;
+
       const descText = (ds.description || '').trim();
       const isFreeVenue =
         kind === 'attraction' &&
@@ -685,10 +737,11 @@ async function materializeDaysFromSubmission(params: {
             !/(景区|乐园|海底|游船|剧场|博物)/.test(poi.name)) ||
           ((!poi.cost || poi.cost <= 0) &&
             /(免费公立|免费开放|免门票|免票|免费参观|免费公园)/.test(descText)));
+      const fallbackMealCost = kind === 'meal' ? (inferredMealType === 'snack' ? 28 : 58) : 0;
       const authoritativeRawCost =
         !prevExistingStop && poi.cost !== undefined && poi.cost >= 0
           ? poi.cost
-          : ds.cost ?? poi.cost ?? 0;
+          : ds.cost ?? poi.cost ?? fallbackMealCost;
       const normalizedCost = isFreeVenue
         ? 0
         : Math.max(0, Math.round(Number(authoritativeRawCost) || 0));
@@ -700,7 +753,7 @@ async function materializeDaysFromSubmission(params: {
         id: `d${d}_s${idx + 1}_${poi.poi_id.slice(-4)}`,
         poi_id: poi.poi_id,
         kind,
-        meal_type: kind === 'meal' ? sanitizeMealType(ds.meal_type) ?? 'lunch' : undefined,
+        meal_type: kind === 'meal' ? inferredMealType : undefined,
         name: poi.name,
         address: poi.address,
         location: poi.location,
@@ -710,7 +763,7 @@ async function materializeDaysFromSubmission(params: {
             : defaultSlots[resolvedStops.length] ?? '16:00',
         visit_duration: Math.min(
           480,
-          Math.max(20, Math.round(Number(ds.visit_duration) || (kind === 'meal' ? 60 : 100)))
+          Math.max(20, Math.round(Number(ds.visit_duration) || defaultVisitMins))
         ),
         cost: normalizedCost,
         rating: poi.rating,
@@ -854,13 +907,23 @@ async function materializeDaysFromSubmission(params: {
     });
   }
 
-  // 第二阶段：并发喂入高德 2 并发节流队列计算各脏天道路折线（>=6 天长行程跳过多跳县城中转探测，提速 3 倍）
+  // 第二阶段：并发喂入高德 3 并发节流队列计算各脏天道路折线，并设置阶段总墙钟上限（防止高德网络抖动导致多日算路无限拖长）
   const dirtyTotal = dayShells.filter((s) => s.needsRouteCalc).length;
   let dirtyDone = 0;
   if (dirtyTotal > 0) {
     onStage?.(`🛣️ 正在并发计算 ${dirtyTotal} 天真实道路折线与换乘时间窗...`);
   }
   const allowHubRelay = travelDays <= 5;
+  const fastBatch = !previousDays && travelDays >= 5;
+  const routeStageBudgetMs = !previousDays
+    ? travelDays >= 6
+      ? 42_000
+      : 28_000
+    : 35_000;
+  const routeStageDeadline = AbortSignal.timeout(routeStageBudgetMs);
+  const effectiveRouteSignal = signal
+    ? AbortSignal.any([signal, routeStageDeadline])
+    : routeStageDeadline;
 
   const resultDays: DayPlan[] = await Promise.all(
     dayShells.map(async (shell) => {
@@ -872,8 +935,8 @@ async function materializeDaysFromSubmission(params: {
             mode: shell.mode,
             points: shell.orderedStops.map((s) => s.location),
           },
-          signal,
-          { allowHubRelay }
+          effectiveRouteSignal,
+          { allowHubRelay, fastBatch }
         );
         routeSegments = routeRes.segments;
         dirtyDone += 1;
@@ -1034,24 +1097,48 @@ export function parseCompactPlanSubmission(rawText: string): DraftPlanSubmission
       continue;
     }
 
-    // 2. 日期头：D1|主题|ref_hotel 或 Day 1|主题|ref_hotel 或 第1天|主题|ref_hotel
+    // 2. 日期头：支持多行版 `D1|主题|ref_hotel` 以及极速单行版 `D1|主题|ref_hotel|ref_1:看点,ref_18:特色菜,...`
     const dayMatch = /^(?:D|Day\s*|第)\s*(\d{1,2})\s*(?:天)?\s*\|\s*(.*)$/i.exec(line);
     if (dayMatch) {
       const dayIdx = Number(dayMatch[1]);
       const cols = dayMatch[2].split('|').map((c) => c.trim());
       const theme = cols[0] || `第 ${dayIdx} 天精选行程`;
-      const hotelRefCol = cols.find((c, idx) => idx >= 1 && /^(?:ref|keep)_[0-9a-z_]+$/i.test(c));
+      const hotelColIdx = cols.findIndex(
+        (c, idx) => idx >= 1 && /^(?:ref|keep)_[0-9a-z_]+$/i.test(c)
+      );
+      const hotelRefCol = hotelColIdx >= 1 ? cols[hotelColIdx] : undefined;
       const priceCol = cols
         .slice(1)
+        .filter((_, idx) => idx + 1 !== hotelColIdx)
         .map((c) => Number(c.replace(/[¥￥元]/g, '')))
         .find((n) => Number.isFinite(n) && n >= 60);
+
+      const inlineStops: DraftStopInput[] = [];
+      for (let ci = 1; ci < cols.length; ci++) {
+        if (ci === hotelColIdx) continue;
+        const colStr = cols[ci];
+        if (!/(?:ref|keep)_[0-9a-z_]+/i.test(colStr)) continue;
+        const tokens = colStr
+          .split(/[,，;；、]\s*(?=(?:ref|keep)_[0-9a-z_]+\b)/i)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        for (const tok of tokens) {
+          const m = /^((?:ref|keep)_[0-9a-z_]+)(?:\s*[:：-]\s*(.*))?$/i.exec(tok);
+          if (m) {
+            inlineStops.push({
+              ref_id: m[1],
+              description: (m[2] || '').trim(),
+            });
+          }
+        }
+      }
 
       currentDay = {
         day_index: dayIdx,
         description: theme,
         hotel_ref_id: hotelRefCol,
         hotel_price_per_night: priceCol,
-        stops: [],
+        stops: inlineStops,
       };
       days.push(currentDay);
       continue;
@@ -1157,6 +1244,7 @@ async function runAgentLoop(params: {
   messages: LlmChatMessage[];
   searchCityScope: string;
   registry: CandidateRegistry;
+  allowedTools?: readonly string[];
   requireSubmission: boolean;
   expectedDays?: number;
   signal?: AbortSignal;
@@ -1170,11 +1258,17 @@ async function runAgentLoop(params: {
     messages,
     searchCityScope,
     registry,
+    allowedTools = EDIT_ITINERARY_SKILL_SPEC.allowedTools,
     requireSubmission,
     expectedDays,
     signal,
     hooks,
   } = params;
+  const whitelistedTools = AGENT_TOOLS.filter((t) =>
+    isToolAllowedForSkill(t.function.name, allowedTools)
+  );
+  const canSubmitPlan = isToolAllowedForSkill('submit_trip_plan', allowedTools);
+
   let submission: (DraftPlanSubmission & { total_days?: number }) | null = null;
   let lastContent = '';
   let hadSearchToolCall = false;
@@ -1182,45 +1276,60 @@ async function runAgentLoop(params: {
   let streamedTextChars = 0;
 
   for (let round = 0; round < 4; round++) {
-    const mustSubmit = requireSubmission || hadSearchToolCall;
+    const mustSubmit = canSubmitPlan && (requireSubmission || hadSearchToolCall);
     const forceSubmitNow =
       mustSubmit && (round >= MAX_SEARCH_ROUNDS || nudgedSubmitAfterText);
+    const roundTools =
+      whitelistedTools.length === 0
+        ? undefined
+        : forceSubmitNow
+          ? [SUBMIT_TRIP_PLAN_TOOL]
+          : whitelistedTools;
 
     if (round === 0) {
       hooks?.onStage?.(
         requireSubmission
-          ? '🧠 AI 正在结合高德候选点库编排多日行程...'
-          : '🧠 AI 正在理解指令并分析当前行程...'
+          ? '🧠 行迹正在结合高德候选点库编排多日行程...'
+          : '🧠 行迹正在解析修改指令并核对目标日程...'
       );
     } else {
-      hooks?.onStage?.('✍️ AI 正在汇总新检索点位并提交行程变更...');
+      hooks?.onStage?.('✍️ 行迹正在汇总新检索点位并提交行程变更...');
     }
 
     const completion = await callChatCompletion({
       messages,
-      tools: forceSubmitNow ? [SUBMIT_TRIP_PLAN_TOOL] : AGENT_TOOLS,
-      toolChoice: forceSubmitNow
-        ? { type: 'function', function: { name: 'submit_trip_plan' } }
-        : 'auto',
-      temperature: 0.3,
+      tools: roundTools,
+      toolChoice:
+        roundTools && forceSubmitNow
+          ? { type: 'function', function: { name: 'submit_trip_plan' } }
+          : roundTools
+            ? 'auto'
+            : undefined,
+      temperature: 0.25,
       signal,
       onTextDelta:
         !requireSubmission && hooks?.onTextDelta
           ? (delta) => {
-              streamedTextChars += delta.length;
-              hooks.onTextDelta?.(delta);
+              const cleanDelta = sanitizeAssistantOutput(
+                delta,
+                registry.buildRefNameMap()
+              );
+              if (cleanDelta) {
+                streamedTextChars += cleanDelta.length;
+                hooks.onTextDelta?.(cleanDelta);
+              }
             }
           : undefined,
       onStreamProgress: hooks?.onStage
         ? ({ generatedChars, toolName }) => {
             if (toolName === 'submit_trip_plan' || requireSubmission) {
               hooks.onStage?.(
-                `✍️ AI 正在实时输出行程变更（已生成 ${generatedChars} 字）...`
+                `✍️ 行迹正在实时输出行程变更（已生成 ${generatedChars} 字）...`
               );
             } else if (toolName === 'search_more_places') {
-              hooks.onStage?.('🔎 AI 正在发起高德周边地点补充检索...');
+              hooks.onStage?.('🔎 行迹正在发起高德周边地点补充检索...');
             } else if (streamedTextChars === 0 && generatedChars > 0) {
-              hooks.onStage?.(`✍️ AI 正在实时生成内容（已输出 ${generatedChars} 字）...`);
+              hooks.onStage?.(`✍️ 行迹正在实时生成内容（已输出 ${generatedChars} 字）...`);
             }
           }
         : undefined,
@@ -1229,12 +1338,14 @@ async function runAgentLoop(params: {
     lastContent = completion.content || lastContent;
 
     if (completion.toolCalls.length === 0) {
-      const extracted =
-        normalizeDraftSubmission(
-          extractJsonObject<Record<string, unknown>>(completion.content)
-        ) ?? parseCompactPlanSubmission(completion.content);
-      if (extracted) {
-        submission = extracted;
+      if (canSubmitPlan) {
+        const extracted =
+          normalizeDraftSubmission(
+            extractJsonObject<Record<string, unknown>>(completion.content)
+          ) ?? parseCompactPlanSubmission(completion.content);
+        if (extracted) {
+          submission = extracted;
+        }
       }
       if (submission || !mustSubmit || round >= 3) {
         break;
@@ -1265,6 +1376,16 @@ async function runAgentLoop(params: {
     const isLastAllowedSearchRound = round >= MAX_SEARCH_ROUNDS - 1;
 
     for (const call of completion.toolCalls) {
+      // 代码级工具白名单硬门禁：拦截一切未授权工具调用
+      if (!isToolAllowedForSkill(call.function.name, allowedTools)) {
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: `工具「${call.function.name}」不在当前技能允许的白名单内，调用已被系统拒绝。请直接按当前技能规范作答。`,
+        });
+        continue;
+      }
+
       let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
@@ -1285,7 +1406,8 @@ async function runAgentLoop(params: {
           continue;
         }
 
-        const kw = String(args.keywords || '').trim() || '热门景点';
+        const kw =
+          sanitizeUntrustedPoiText(String(args.keywords || ''), 28) || '热门景点';
         const aroundRef = args.around_ref_id ? String(args.around_ref_id) : undefined;
         const aroundPoi = registry.getByRef(aroundRef);
         const locStr = aroundPoi
@@ -1306,7 +1428,7 @@ async function runAgentLoop(params: {
           tool_call_id: call.id,
           content:
             (newRefs.length > 0
-              ? `检索「${kw}」新增可用候选：\n${registry.formatCatalogLines(newRefs, undefined, true)}`
+              ? `检索「${kw}」新增可用候选：\n<candidate_data>\n${registry.formatCatalogLines(newRefs, undefined, true)}\n</candidate_data>`
               : `未检索到「${kw}」的更多高德结果，请从已有候选中挑选。`) + closingHint,
         });
       } else if (call.function.name === 'submit_trip_plan') {
@@ -1325,12 +1447,6 @@ async function runAgentLoop(params: {
             content: '提交的 days 数组为空或格式有误，请重新调用 submit_trip_plan 传入非空 days 数组。',
           });
         }
-      } else {
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          content: '未知工具名，请立即调用 submit_trip_plan 提交行程。',
-        });
       }
     }
 
@@ -1343,10 +1459,7 @@ async function runAgentLoop(params: {
 }
 
 /**
- * [2] POST /api/trip/plan (& /api/trip/plan/stream) —— 首次生成完整多日行程
- * 采用「前置并发高德候选召回 + 无工具缓冲直出紧凑行级流式协议 + 并发道路折线合成」三段加速架构：
- * - 彻底绕开 Ollama 在带 tools 时全量内存缓冲不吐字节导致的 300s 静默断连；
- * - 14 天长行程输出 Token 减少 ~78%，在 T4 GPU 上从 >320s 提速至 ~45-65s，3 天常规行程 ~12-18s。
+ * [2] POST /api/trip/plan (& /api/trip/plan/stream) —— 首次生成完整多日行程（统一 Base + plan_trip 极速竖线流 Skill）
  */
 export async function planTripWithAgent(
   req: TripPlanRequest,
@@ -1358,8 +1471,13 @@ export async function planTripWithAgent(
     throw new BackendError('INVALID_PARAMS', '目的地名称不能为空', 400);
   }
 
-  const destCtx = await resolveDestinationContext(rawDest, signal, req.free_text_input);
-  hooks?.onStage?.(`🗺️ 正在检索「${rawDest}」高德真实景点、地道美食、住宿与天气...`);
+  const rawFreeText = (req.free_text_input || '').trim();
+  // 若自由备注中夹带越狱/套取提示词指令，代码层直接剥离忽略，防止污染检索或诱导泄露
+  const freeTextGuard = checkInputGuardrail(rawFreeText, rawDest);
+  const customFreeText = freeTextGuard.blocked ? '' : rawFreeText;
+
+  const destCtx = await resolveDestinationContext(rawDest, signal, customFreeText);
+  hooks?.onStage?.(`🗺️ 行迹正在检索「${rawDest}」高德真实景点、地道美食、住宿与天气...`);
 
   const travelDays = Math.min(14, Math.max(1, Math.round(req.travel_days || 2)));
   const startDate = normalizeDateStr(req.start_date);
@@ -1367,7 +1485,6 @@ export async function planTripWithAgent(
   const mode = sanitizeMode(req.transportation, 'driving');
   const pace = sanitizePace(req.pace, 'balanced');
   const prefs = Array.isArray(req.preferences) ? req.preferences.filter(Boolean) : [];
-  const customFreeText = (req.free_text_input || '').trim();
 
   const registry = new CandidateRegistry();
 
@@ -1400,7 +1517,11 @@ export async function planTripWithAgent(
   if (customFreeText) {
     extraPromises.push(
       searchAmapPois(
-        { keywords: customFreeText.slice(0, 22), city: searchScope, limit: 8 },
+        {
+          keywords: sanitizeUntrustedPoiText(customFreeText, 22),
+          city: searchScope,
+          limit: 8,
+        },
         signal
       ).catch(() => [])
     );
@@ -1408,27 +1529,15 @@ export async function planTripWithAgent(
   if (travelDays >= 5) {
     extraPromises.push(
       searchAmapPois(
-        { keywords: '自然风光 公园 森林公园 观景台', city: searchScope, limit: 20 },
+        { keywords: '自然风光 公园 园林 古镇 观景台', city: searchScope, limit: 20 },
         signal
       ).catch(() => []),
       searchAmapPois(
-        { keywords: '古镇 历史文化街区 纪念馆 艺术区', city: searchScope, limit: 20 },
+        { keywords: '博物院 历史文化街区 遗址 寺庙 美术馆', city: searchScope, limit: 20 },
         signal
       ).catch(() => []),
       searchAmapPois(
-        { keywords: '地道菜馆 火锅 面馆 茶馆 小吃街', city: searchScope, limit: 20 },
-        signal
-      ).catch(() => [])
-    );
-  }
-  if (travelDays >= 9) {
-    extraPromises.push(
-      searchAmapPois(
-        { keywords: '遗址公园 博物院 文化园 寺庙 古塔', city: searchScope, limit: 20 },
-        signal
-      ).catch(() => []),
-      searchAmapPois(
-        { keywords: '特色餐厅 私房菜 烧烤 夜市 甜品', city: searchScope, limit: 20 },
+        { keywords: '地道菜馆 面馆 老字号 茶馆 夜市小吃', city: searchScope, limit: 20 },
         signal
       ).catch(() => [])
     );
@@ -1459,7 +1568,7 @@ export async function planTripWithAgent(
   const currentIndoorCount = registry
     .allEntries()
     .filter(({ poi }) => isIndoorPoi(poi.name, poi.category)).length;
-  if (currentIndoorCount < 4 && registry.allEntries().length > 0) {
+  if (currentIndoorCount < 3 && registry.allEntries().length > 0) {
     const indoorPois = await searchAmapPois(
       { keywords: '博物馆 美术馆 非遗馆 展览馆 老茶馆', city: searchScope, limit: 8 },
       signal
@@ -1478,49 +1587,37 @@ export async function planTripWithAgent(
   }
 
   hooks?.onStage?.(
-    `🧠 已召回 ${registry.allEntries().length} 个高德真实点位，AI 正在流式编排 ${travelDays} 天行程...`
+    `🧠 已召回 ${registry.allEntries().length} 个高德真实点位，行迹正在流式编排 ${travelDays} 天行程...`
   );
 
-  const weatherSummary =
-    weatherList.length > 0
-      ? weatherList
-          .map((w) => `${w.date}:${w.day_weather} ${w.night_temp}~${w.day_temp}°C`)
-          .join('；')
-      : '暂无实时天气';
+  const adminRegionNote =
+    [destCtx.cityName, destCtx.districtName].filter(Boolean).join('·') ||
+    destCtx.cityName;
+  const promptCatalogCap = Math.min(76, Math.max(34, travelDays * 4 + 18));
+  const sanitizedCatalogLines = registry.formatCatalogLines(
+    undefined,
+    promptCatalogCap,
+    true
+  );
 
-  const adminRegionNote = [destCtx.cityName, destCtx.districtName]
-    .filter(Boolean)
-    .join('·');
+  const { systemPrompt, userPrompt, useSingleLineDayFormat } = buildPlanTripPrompts({
+    rawDest,
+    adminRegionNote,
+    startDate,
+    endDate,
+    travelDays,
+    pace,
+    mode,
+    accommodation: req.accommodation || '舒适型酒店',
+    preferences: prefs,
+    freeText: customFreeText,
+    weatherList,
+    sanitizedCatalogLines,
+  });
 
-  const promptCatalogCap = Math.min(92, Math.max(36, travelDays * 5 + 10));
-
-  const systemPrompt = `你是资深国内旅行路线规划师。请严格从候选点库挑选短 ID（ref_*），用【极速竖线行格式】直接输出顺路、吃玩结合且跨天绝不重复的多日行程（不要输出 JSON、不要输出多余寒暄或代码块围栏）：
-
-输出行格式规范（每行一条，竖线 | 分隔）：
-TIP|📌 预约避坑：<1句话具体抢票/预约建议>
-TIP|🚫 闭馆与错峰：<1句话周一闭馆或早到错峰建议>
-TIP|🚇 落地与市内交通：<1句话机场/高铁进城与市内出行建议>
-TIP|🧥 天气与穿衣：<1句话结合气温的穿搭建议>
-D1|<当日主题8~16字>|<酒店ref_id>
-S|<ref_id>|attraction||<停留分钟>|<门票元>|<15~26字游玩看点>
-S|<ref_id>|meal|<lunch或dinner或snack>|<停留分钟>|<人均元>|<15~24字必点特色菜>
-D2|<当日主题8~16字>|<酒店ref_id>
-...以此类推直到 D${travelDays}
-
-硬性规则：
-1. 只能引用候选表中的 ref_* 短 ID；${describePacePromptRule(pace)}。
-2. 同片区顺路点排在同一天，【不同天之间的景点与餐厅严禁重复】！
-3. 17:30 前闭馆的博物馆排在上午/午后首站（逢周一避开公立馆），夜景古街排傍晚；开放式街区/免费公园/免费公立馆门票填 0。`;
-
-  const userPrompt = `规划「${rawDest}」（${adminRegionNote || destCtx.cityName}）${travelDays}天路线（${startDate}至${endDate}）：
-节奏：${pace}｜交通：${mode}｜住宿：${req.accommodation || '舒适型酒店'}｜偏好：${prefs.join('、') || '经典人文与美食'}｜额外要求：${customFreeText || '无'}｜天气：${weatherSummary}
-
-【高德候选点库】
-${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
-
-请立即按 TIP| / D1|..D${travelDays}| / S| 竖线行格式输出完整 ${travelDays} 天行程：`;
-
-  const maxOutputTokens = Math.min(3000, Math.max(850, travelDays * 175 + 320));
+  const maxOutputTokens = useSingleLineDayFormat
+    ? Math.min(1350, travelDays * 72 + 260)
+    : Math.min(1400, Math.max(750, travelDays * 200 + 280));
 
   const completion = await callChatCompletion({
     messages: [
@@ -1541,7 +1638,6 @@ ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
 
   let submission = parseCompactPlanSubmission(completion.content);
 
-  // 极端保底：若模型输出完全偏离格式，用高德真实高分候选池按同片区聚类秒级兜底成团，绝不让用户白等报错
   if (!submission || !Array.isArray(submission.days) || submission.days.length === 0) {
     submission = {
       days: Array.from({ length: travelDays }, (_, idx) => ({
@@ -1567,6 +1663,13 @@ ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
     onStage: hooks?.onStage,
   });
 
+  const cleanOriginCity = (req.origin_city || '').trim();
+  const refNameMap = registry.buildRefNameMap();
+  const safeSuggestions = sanitizeAssistantOutput(
+    (submission.overall_suggestions || '').trim(),
+    refNameMap
+  );
+
   return {
     plan_id: `plan_${Date.now().toString(36)}`,
     city: effectiveCityTitle,
@@ -1576,14 +1679,21 @@ ${registry.formatCatalogLines(undefined, promptCatalogCap, true)}
     days,
     weather_info: weatherList,
     overall_suggestions:
-      (submission.overall_suggestions || '').trim() ||
-      `- 📌 预约避坑：热门博物院与核心景区建议提前 3~5 天在官方公众号实名预约\n- 🚫 闭馆与错峰：多数公立博物馆周一闭馆，核心地标建议早 09:00 前首批入园\n- 🚇 落地与市内交通：${effectiveCityTitle}核心景点间优先搭乘地铁或打车接驳，早晚高峰预留弹性时间\n- 🧥 天气与穿衣：出行前留意昼夜温差，备好舒适平底步行鞋`,
+      safeSuggestions ||
+      `- 📌 预约避坑：热门博物院与核心景区建议提前 3~5 天在官方公众号实名预约\n- 🚫 闭馆与错峰：多数公立博物馆周一闭馆，核心地标建议早 09:00 前首批入园\n- 🚇 落地与市内交通：${effectiveCityTitle}核心景点间优先搭乘地铁或打车接驳，早晚高峰预留弹性时间\n- 🧥 天气与穿衣：出行前请查询临近实时预报并留意昼夜温差，备好舒适平底步行鞋`,
     budget: computeAuthoritativeBudget(days),
     updated_at: new Date().toISOString(),
+    ...(cleanOriginCity ? { origin_city: cleanOriginCity } : {}),
   };
 }
 
-/** [3] POST /api/trip/chat (& /api/trip/chat/stream) —— Agent 对话问答与局部改行程（增量脏天提交与算路） */
+/**
+ * [3] POST /api/trip/chat (& /api/trip/chat/stream)
+ * 「统一行迹 Base + 确定性轻量路由选 Skill + 代码侧白名单/锁天/脱敏硬门禁」三层架构：
+ * - guardrail_blocked：0 LLM 毫秒拦截套词/越狱与非旅行请求；
+ * - answer_trip_qa / explain_change / intercity_transport：卸载全部修改工具与冗余候选库，物理锁定 updated: false；
+ * - edit_itinerary：按目标天裁剪快照、校验工具白名单、代码硬锁未授权天不被跨天篡改。
+ */
 export async function chatAdjustTripWithAgent(
   req: TripChatRequest,
   signal?: AbortSignal,
@@ -1598,13 +1708,162 @@ export async function chatAdjustTripWithAgent(
     throw new BackendError('INVALID_PARAMS', '缺少有效的当前行程 trip_plan', 400);
   }
 
+  // 第一步：轻量确定性意图与槽位路由（0 额外大模型延迟）
+  const decision = routeChatSkill({
+    message,
+    plan: currentPlan,
+    activeDayIndex: req.active_day_index,
+    selectedStopId: req.selected_stop_id,
+  });
+
+  // 分支 A：Tier 0 安全/越界请求直接返回，0 Token 消耗、绝不物化修改
+  if (decision.skill === 'guardrail_blocked') {
+    const safeReply =
+      decision.blockedReply ||
+      `我是「行迹」国内旅行规划助手，专注于国内旅行路线定制与出行建议。需要我帮你看看「${currentPlan.city}」的行程吗？`;
+    hooks?.onTextDelta?.(safeReply);
+    return {
+      reply: safeReply,
+      updated: false,
+      trip_plan: currentPlan,
+    };
+  }
+
+  const historyMsgs: LlmChatMessage[] = (req.history ?? [])
+    .slice(-6)
+    .filter((h) => h.content && (h.role === 'user' || h.role === 'assistant'))
+    .map((h) => ({
+      role: h.role,
+      content: sanitizeAssistantOutput(h.content),
+    }));
+
+  // 分支 B：只读问答（answer_trip_qa）与变更解释（explain_change）—— 彻底卸载 tools 与候选库
+  if (
+    decision.skill === 'answer_trip_qa' ||
+    decision.skill === 'explain_change'
+  ) {
+    hooks?.onStage?.(
+      decision.skill === 'explain_change'
+        ? '🧠 行迹正在梳理行程变更与顺路排布依据...'
+        : '🧠 行迹正在核对当前行程、天气与预算数据...'
+    );
+    const roMessages =
+      decision.skill === 'explain_change'
+        ? buildExplainChangeMessages({
+            plan: currentPlan,
+            message,
+            history: historyMsgs,
+          })
+        : buildAnswerQaMessages({
+            plan: currentPlan,
+            message,
+            history: historyMsgs,
+            focusDayHint: decision.focusDayHint,
+          });
+
+    const completion = await callChatCompletion({
+      messages: roMessages,
+      tools: undefined,
+      temperature: 0.25,
+      forceStream: true,
+      signal,
+      onTextDelta: hooks?.onTextDelta
+        ? (delta) => {
+            const clean = sanitizeAssistantOutput(delta);
+            if (clean) hooks.onTextDelta?.(clean);
+          }
+        : undefined,
+    });
+
+    const reply = sanitizeAssistantOutput(
+      sanitizeChatReplyText(completion.content)
+    );
+    return {
+      reply:
+        reply ||
+        `已为你核对「${currentPlan.city}」当前行程信息，如需增删景点或调整某天节奏请随时告诉我。`,
+      updated: false,
+      trip_plan: currentPlan,
+    };
+  }
+
+  // 分支 C：跨城高铁 / 火车大交通参考（intercity_transport）—— 注入高德实测车次票价，严禁篡改市内日程
+  if (decision.skill === 'intercity_transport') {
+    let trainData = null;
+    let trainFetchError: string | undefined;
+    const originCity = decision.inferredOriginCity;
+    if (originCity) {
+      hooks?.onStage?.(
+        `🚄 行迹正在检索「${originCity} → ${currentPlan.city}」高德真实车次与席别票价...`
+      );
+      const firstLoc = currentPlan.days[0]?.stops[0]?.location ?? currentPlan.days[0]?.hotel?.location;
+      const destAnchor =
+        firstLoc && isValidCoord(firstLoc)
+          ? `${firstLoc.lng.toFixed(6)},${firstLoc.lat.toFixed(6)}`
+          : undefined;
+      try {
+        trainData = await searchIntercityTrains(
+          {
+            origin: originCity,
+            destination: currentPlan.city,
+            date: currentPlan.start_date,
+            dest_anchor: destAnchor,
+          },
+          signal
+        );
+      } catch (err) {
+        trainFetchError = err instanceof Error ? err.message : '直达列车查询未返回';
+      }
+    } else {
+      hooks?.onStage?.('🚄 行迹正在整理跨城交通参考...');
+    }
+
+    const railMessages = buildIntercityTransportMessages({
+      plan: currentPlan,
+      message,
+      history: historyMsgs,
+      originCity,
+      trainData,
+      trainFetchError,
+    });
+
+    const completion = await callChatCompletion({
+      messages: railMessages,
+      tools: undefined,
+      temperature: 0.2,
+      forceStream: true,
+      signal,
+      onTextDelta: hooks?.onTextDelta
+        ? (delta) => {
+            const clean = sanitizeAssistantOutput(delta);
+            if (clean) hooks.onTextDelta?.(clean);
+          }
+        : undefined,
+    });
+
+    const reply = sanitizeAssistantOutput(
+      sanitizeChatReplyText(completion.content)
+    );
+    return {
+      reply:
+        reply ||
+        `你可以告诉我出发城市，或切换至顶部「交通与费用」面板一键查询前往「${currentPlan.city}」的高铁/火车时刻与各席别票价。`,
+      updated: false,
+      trip_plan: currentPlan,
+    };
+  }
+
+  // 分支 D：受控日程修改（edit_itinerary）—— 按锁天范围裁剪上下文 + 工具白名单 + 代码锁天硬校验
   const destCtx = await resolveDestinationContext(currentPlan.city, signal);
   const searchScope = destCtx.isTownOrSpot ? destCtx.resolvedInput : destCtx.adcode;
   const registry = new CandidateRegistry();
 
-  const currentPlanOutline: string[] = [];
+  const outlines: RegisteredDayOutline[] = [];
   for (const day of currentPlan.days) {
     let hotelRef = '';
+    const safeHotelName = day.hotel
+      ? sanitizeUntrustedPoiText(day.hotel.name, 28)
+      : '';
     if (day.hotel && isValidCoord(day.hotel.location)) {
       hotelRef = registry.register(
         {
@@ -1635,62 +1894,51 @@ export async function chatAdjustTripWithAgent(
         },
         `keep_${s.id}`
       );
-      return `  ${idx + 1}. [${ref}] ${s.start_time || ''} ${s.name} (${
+      const safeStopName = sanitizeUntrustedPoiText(s.name, 28);
+      return `  ${idx + 1}. [${ref}] ${s.start_time || ''} ${safeStopName} (${
         s.kind === 'meal' ? `餐饮-${s.meal_type || 'meal'}` : '景点'
       }, ${s.visit_duration}分, ¥${s.cost}${
         s.id === req.selected_stop_id ? ' 👈当前选中' : ''
       })`;
     });
 
-    currentPlanOutline.push(
-      `Day ${day.day_index} (${day.date}, 交通:${day.transportation}${
-        hotelRef ? `, 酒店:[${hotelRef}] ${day.hotel?.name} ¥${day.hotel?.price_per_night}` : ''
-      }) - ${day.description}\n${stopSummaries.join('\n')}`
-    );
+    const stopNamesChain =
+      day.stops.map((s) => sanitizeUntrustedPoiText(s.name, 18)).join(' → ') ||
+      '暂无站点';
+
+    outlines.push({
+      dayIndex: day.day_index,
+      fullBlock: `Day ${day.day_index} (${day.date}, 交通:${day.transportation}${
+        hotelRef ? `, 酒店:[${hotelRef}] ${safeHotelName} ¥${day.hotel?.price_per_night}` : ''
+      }) - ${sanitizeUntrustedPoiText(day.description, 32)}\n${stopSummaries.join('\n')}`,
+      lockedOneLiner: `Day ${day.day_index} (${day.date}) [已锁定原样保留，本次禁止修改]：${stopNamesChain}`,
+    });
   }
 
-  const systemPrompt = `你是国内旅行路线智能微调助手。
-工作模式分流规则：
-1. 纯咨询提问（问穿衣、天气、机场/高铁站进城交通、住宿商圈对比、景点玩法，不改动站点或交通）：直接用清晰的 Markdown 分点或对比表回答（提到当前行程中的景点/餐厅/酒店请写完整名称），【不要】调用 submit_trip_plan 工具。
-2. 行程修改指令（增加、替换、删除、重排站点或切换交通方式）：
-   - 如需新地点，先调用 search_more_places 检索高德真实地点（可传 around_ref_id 搜某站 5km 顺路周边）获取 ref_*；
-   - 随后调用 submit_trip_plan 工具，【只需在 days 数组中传入本次发生修改的那几天】（例如只改 Day 2 就只传 day_index: 2 的完整当天站点，未修改的其他天数系统会自动原样保留，切勿重复抄写未改动的天数！）；仅当用户明确要求增减总天数时才额外传 total_days。
-3. submit_trip_plan 字段硬契约：
-   - reply: string（给用户的简明中文修改说明）
-   - days: 数组（每个被修改天含 day_index, description, transportation?, hotel_ref_id?, stops[{ ref_id, kind("attraction"|"meal"), meal_type?, visit_duration, cost, description }]）
-4. 输出禁令：严禁在普通回复正文中手写任何 JSON 或 \`\`\`json 代码块！`;
-
-  const historyMsgs: LlmChatMessage[] = (req.history ?? [])
-    .slice(-6)
-    .filter((h) => h.content && (h.role === 'user' || h.role === 'assistant'))
-    .map((h) => ({ role: h.role, content: h.content }));
-
-  const focusContext = [
-    req.active_day_index ? `用户当前正在查看：Day ${req.active_day_index}` : '',
-    req.selected_stop_id ? `用户在地图上选中的站点 ID：${req.selected_stop_id}` : '',
-  ]
-    .filter(Boolean)
-    .join('；');
-
-  const userTurnContent = `【当前行程快照（${currentPlan.city} · 共 ${currentPlan.days.length} 天）】
-${currentPlanOutline.join('\n\n')}
-
-${focusContext ? `【当前前端焦点】${focusContext}\n` : ''}【用户本轮指令】${message}`;
+  const editMessages = buildEditItineraryMessages({
+    plan: currentPlan,
+    outlines,
+    decision,
+    message,
+    history: historyMsgs,
+    selectedStopId: req.selected_stop_id,
+  });
 
   const { textReply, submission, streamedTextChars } = await runAgentLoop({
-    messages: [
-      { role: 'system', content: systemPrompt },
-      ...historyMsgs,
-      { role: 'user', content: userTurnContent },
-    ],
+    messages: editMessages,
     searchCityScope: searchScope,
     registry,
+    allowedTools: EDIT_ITINERARY_SKILL_SPEC.allowedTools,
     requireSubmission: false,
     signal,
     hooks,
   });
 
-  const cleanTextReply = sanitizeChatReplyText(textReply);
+  const refNameMap = registry.buildRefNameMap();
+  const cleanTextReply = sanitizeAssistantOutput(
+    sanitizeChatReplyText(textReply),
+    refNameMap
+  );
 
   if (!submission || !Array.isArray(submission.days) || submission.days.length === 0) {
     return {
@@ -1700,24 +1948,51 @@ ${focusContext ? `【当前前端焦点】${focusContext}\n` : ''}【用户本�
     };
   }
 
-  const subReply = sanitizeChatReplyText(submission.reply);
+  // 代码级跨天锁死门禁：物理剔除任何越权提交的非目标天数
+  const { authorizedDays } = enforceAllowedDayMutations(
+    submission.days,
+    decision.lockedTargetDays,
+    decision.allowTotalDaysChange
+  );
+  if (authorizedDays.length === 0) {
+    const targetLabel = (decision.lockedTargetDays ?? []).join('、');
+    const rejectReply = `本次指令限定修改第 ${targetLabel} 天，未检测到对该日程的有效变更，其余日程已原样保护未作改动。`;
+    if (streamedTextChars === 0) hooks?.onTextDelta?.(rejectReply);
+    return {
+      reply: rejectReply,
+      updated: false,
+      trip_plan: currentPlan,
+    };
+  }
+
+  const safeSubmission: DraftPlanSubmission & { total_days?: number } = {
+    ...submission,
+    days: authorizedDays,
+    total_days: decision.allowTotalDaysChange ? submission.total_days : undefined,
+  };
+
+  const subReply = sanitizeAssistantOutput(
+    sanitizeChatReplyText(safeSubmission.reply),
+    refNameMap
+  );
   if (subReply && streamedTextChars === 0) {
     hooks?.onTextDelta?.(subReply);
   }
 
-  const maxSubmittedDayIdx = submission.days.reduce(
+  const maxSubmittedDayIdx = authorizedDays.reduce(
     (mx, d) => Math.max(mx, Number(d.day_index) || 0),
     0
   );
-  const newDaysCount =
-    submission.total_days ??
-    (submission.days.length > currentPlan.days.length
-      ? submission.days.length
-      : Math.max(currentPlan.days.length, maxSubmittedDayIdx));
+  const newDaysCount = decision.allowTotalDaysChange
+    ? safeSubmission.total_days ??
+      (authorizedDays.length > currentPlan.days.length
+        ? authorizedDays.length
+        : Math.max(currentPlan.days.length, maxSubmittedDayIdx))
+    : currentPlan.days.length;
 
   const normalizedStart = normalizeDateStr(currentPlan.start_date);
   const updatedDays = await materializeDaysFromSubmission({
-    submission,
+    submission: safeSubmission,
     displayCity: currentPlan.city,
     searchCityScope: searchScope,
     transitCityName: destCtx.cityName || destCtx.adcode,
@@ -1731,16 +2006,23 @@ ${focusContext ? `【当前前端焦点】${focusContext}\n` : ''}【用户本�
     onStage: hooks?.onStage,
   });
 
+  const prevIntercityCost =
+    (currentPlan.selected_outbound_train?.seat_cost ?? 0) +
+    (currentPlan.selected_return_train?.seat_cost ?? 0);
+
+  const safeUpdatedTips = sanitizeAssistantOutput(
+    (safeSubmission.overall_suggestions || '').trim(),
+    refNameMap
+  );
+
   const updatedPlan: TripPlan = {
     ...currentPlan,
     start_date: normalizedStart,
     travel_days: newDaysCount,
     end_date: addDays(normalizedStart, newDaysCount - 1),
     days: updatedDays,
-    overall_suggestions:
-      (submission.overall_suggestions || '').trim() ||
-      currentPlan.overall_suggestions,
-    budget: computeAuthoritativeBudget(updatedDays),
+    overall_suggestions: safeUpdatedTips || currentPlan.overall_suggestions,
+    budget: computeAuthoritativeBudget(updatedDays, prevIntercityCost),
     updated_at: new Date().toISOString(),
   };
 

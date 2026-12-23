@@ -304,6 +304,7 @@ async function consumeSseResponseStream(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let rawContent = '';
+  let reasoningChars = 0;
   let emittedVisibleLen = 0;
   let lastProgressAt = 0;
 
@@ -323,6 +324,8 @@ async function consumeSseResponseStream(
       choices?: Array<{
         delta?: {
           content?: string | null;
+          reasoning?: string | null;
+          reasoning_content?: string | null;
           tool_calls?: Array<{
             index?: number;
             id?: string;
@@ -331,6 +334,8 @@ async function consumeSseResponseStream(
         };
         message?: {
           content?: string | null;
+          reasoning?: string | null;
+          reasoning_content?: string | null;
           tool_calls?: unknown;
         };
       }>;
@@ -348,6 +353,16 @@ async function consumeSseResponseStream(
 
     const choice = chunk.choices?.[0];
     if (!choice) return;
+
+    const deltaReasoning =
+      choice.delta?.reasoning ??
+      choice.delta?.reasoning_content ??
+      choice.message?.reasoning ??
+      choice.message?.reasoning_content ??
+      '';
+    if (typeof deltaReasoning === 'string' && deltaReasoning.length > 0) {
+      reasoningChars += deltaReasoning.length;
+    }
 
     const deltaContent =
       choice.delta?.content ?? choice.message?.content ?? '';
@@ -396,7 +411,7 @@ async function consumeSseResponseStream(
             toolArgsChars += v.arguments.length;
             if (v.name) activeToolName = v.name;
           }
-          const totalChars = cleaned.length + toolArgsChars;
+          const totalChars = cleaned.length + toolArgsChars + reasoningChars;
           if (totalChars > 0 || activeToolName) {
             opts.onStreamProgress({
               generatedChars: totalChars,
@@ -485,6 +500,7 @@ export async function callChatCompletion(params: {
 
   const endpoint = `${cfg.llmBaseUrl}/chat/completions`;
   const isOllamaTagModel = cfg.llmModel.includes(':');
+  const isHybridThinkingModel = /qwen3|deepseek-r1|qwq|gemma4/i.test(cfg.llmModel);
   const hasTools = Boolean(params.tools && params.tools.length > 0);
   const wantStream = Boolean(
     params.forceStream ||
@@ -494,11 +510,14 @@ export async function callChatCompletion(params: {
       (isOllamaTagModel && !hasTools)
   );
   const preparedMessages = prepareMessagesForModel(params.messages, cfg.llmModel);
+  // Ollama /v1/chat/completions 忽略 prompt 内的 /no_think 软标签，必须通过顶层 reasoning_effort: "none" (+ think: false) 在引擎层关闭慢思考
   const body: Record<string, unknown> = {
     model: cfg.llmModel,
     messages: preparedMessages,
     temperature: params.temperature ?? 0.3,
     ...(wantStream ? { stream: true } : {}),
+    ...(isHybridThinkingModel ? { reasoning_effort: 'none' } : {}),
+    ...(isOllamaTagModel && isHybridThinkingModel ? { think: false } : {}),
   };
 
   if (params.maxTokens !== undefined) {
@@ -679,10 +698,14 @@ export async function callChatCompletion(params: {
         res.status === 400 &&
         !downgradedRequestCompat &&
         (body.options !== undefined ||
+          body.reasoning_effort !== undefined ||
+          body.think !== undefined ||
           (body.tools && body.tool_choice !== undefined && body.tool_choice !== 'auto'))
       ) {
         downgradedRequestCompat = true;
         delete body.options;
+        delete body.reasoning_effort;
+        delete body.think;
         if (body.tools) {
           body.tool_choice = 'auto';
         }

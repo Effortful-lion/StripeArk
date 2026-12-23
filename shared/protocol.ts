@@ -220,7 +220,30 @@ export interface Budget {
   total_hotels: number;
   total_meals: number;
   total_transportation: number;
+  /** 已选定的跨城往返高铁/火车票总费用（可选，选定车次后自动计入 total） */
+  total_intercity?: number;
   total: number;
+}
+
+/** 已绑定到当前行程的去程或返程跨城火车方案 */
+export interface SelectedTrainTicket {
+  direction: 'outbound' | 'return';
+  origin_city: string;
+  destination_city: string;
+  date: string;
+  trip: string;
+  train_type: string;
+  departure_station: string;
+  departure_location?: Location;
+  departure_time: string;
+  arrival_station: string;
+  arrival_location?: Location;
+  arrival_time: string;
+  day_offset: number;
+  duration: number;
+  seat_label: string;
+  seat_cost: number;
+  arrival_transit_tip?: string;
 }
 
 /** 顶层完整旅行计划对象 */
@@ -239,6 +262,12 @@ export interface TripPlan {
   unassigned_stops?: StopItem[];
   /** 行程全局自由备注（总览视图可随时编辑） */
   trip_notes?: string;
+  /** 用户设置的出发城市（供跨城火车/高铁一键查询与落地接驳） */
+  origin_city?: string;
+  /** 已选定的去程火车/高铁车次与席别票价 */
+  selected_outbound_train?: SelectedTrainTicket;
+  /** 已选定的返程火车/高铁车次与席别票价 */
+  selected_return_train?: SelectedTrainTicket;
 }
 
 // ==================== 7 个接口入参与出参定义 ====================
@@ -274,6 +303,8 @@ export interface TripPlanRequest {
   preferences: string[];
   free_text_input?: string;
   pace?: TripPace;
+  /** 可选：出发城市（填写后自动记录至 TripPlan.origin_city 供跨城高铁/火车查询） */
+  origin_city?: string;
 }
 
 export interface ChatMessage {
@@ -433,4 +464,75 @@ export const SHARE_API_ENDPOINTS = {
 export const STREAM_API_ENDPOINTS = {
   TRIP_PLAN_STREAM: '/api/trip/plan/stream',
   TRIP_CHAT_STREAM: '/api/trip/chat/stream',
+} as const;
+
+// ==================== 扩展协议：跨城高铁/火车搜索与席别票价 v4 ====================
+
+export interface TrainSeatSpace {
+  /** 高德仓位编码（如 "13" 二等座、"12" 一等座、"21" 商务座、"10" 硬座、"14"/"15"/"16" 硬卧上/中/下、"17"/"18" 软卧上/下） */
+  code: string;
+  /** 可读席别名称（如 "二等座"、"一等座"、"商务座"、"硬卧下铺"） */
+  label: string;
+  /** 席别票价（人民币元） */
+  cost: number;
+}
+
+export interface TrainViaStop {
+  name: string;
+  arrival_time?: string;
+  wait_minutes?: number;
+}
+
+export interface TrainOption {
+  /** 精确车次号（如 "G87"、"D5095"、"Z19"） */
+  trip: string;
+  /** 完整线路名（如 "G87(北京西--西安北)"） */
+  line_name: string;
+  /** 车型标签（"高铁" | "动车" | "城际" | "直达特快" | "特快" | "快速" | "普速"） */
+  train_type: string;
+  departure_station: string;
+  departure_location?: Location;
+  /** 发车时刻 "HH:mm" */
+  departure_time: string;
+  is_start_station: boolean;
+  arrival_station: string;
+  arrival_location?: Location;
+  /** 到达时刻 "HH:mm" */
+  arrival_time: string;
+  /** 跨天天数（0 当日到达，1 次日到达） */
+  day_offset: number;
+  is_end_station: boolean;
+  /** 火车运行耗时（秒） */
+  duration: number;
+  /** 铁路运行里程（米） */
+  distance: number;
+  /** 分席别票价明细（按价格升序排列） */
+  spaces: TrainSeatSpace[];
+  /** 最低席别票价（元） */
+  lowest_cost: number;
+  /** 沿途经停站列表 */
+  via_stops: TrainViaStop[];
+  /** 同线路聚合的备选车次号列表 */
+  alter_trains: string[];
+  /** 高德顺带算出的下火车后市内地铁/公交接驳指引（如 "出站乘地铁2号线 → 钟楼站"） */
+  arrival_transit_tip?: string;
+}
+
+export interface TrainSearchQuery {
+  origin: string;
+  destination: string;
+  date?: string;
+  /** 可选：目的地落地接驳目标坐标 "lng,lat"（如 Day 1 首站或酒店坐标） */
+  dest_anchor?: string;
+}
+
+export interface TrainSearchData {
+  origin_city: string;
+  destination_city: string;
+  date: string;
+  trains: TrainOption[];
+}
+
+export const TRAIN_API_ENDPOINTS = {
+  SEARCH: '/api/map/trains',
 } as const;

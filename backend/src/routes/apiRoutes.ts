@@ -3,6 +3,7 @@ import {
   API_ENDPOINTS,
   SHARE_API_ENDPOINTS,
   STREAM_API_ENDPOINTS,
+  TRAIN_API_ENDPOINTS,
   type HealthData,
   type RouteCalcRequest,
   type ShareCreateRequest,
@@ -27,6 +28,7 @@ import {
   resolveDestinationContext,
   searchAmapPois,
 } from '../services/amapClient.ts';
+import { searchIntercityTrains } from '../services/trainSearch.ts';
 import {
   BackendError,
   createRequestAbortSignal,
@@ -400,6 +402,27 @@ export async function dispatchApiRequest(
     enforceLimit(mapLimiter, `share_read:${identity.key}`, '分享链接访问过于频繁');
     const code = decodeURIComponent(pathname.slice(SHARE_GET_PREFIX.length)).trim();
     sendApiSuccess(res, getSharedTrip(code));
+    return;
+  }
+
+  // ============ 扩展协议：跨城高铁/火车搜索 v4 ============
+  // [T1] GET /api/map/trains?origin=...&destination=...&date=...&dest_anchor=...
+  if (method === 'GET' && pathname === TRAIN_API_ENDPOINTS.SEARCH) {
+    enforceLimit(mapLimiter, resolveIdentity(req).key, '火车车次查询过于频繁');
+    const origin = (parsedUrl.searchParams.get('origin') || '').trim();
+    const destination = (parsedUrl.searchParams.get('destination') || '').trim();
+    const date = (parsedUrl.searchParams.get('date') || '').trim() || undefined;
+    const destAnchor = (parsedUrl.searchParams.get('dest_anchor') || '').trim() || undefined;
+    const data = await searchIntercityTrains(
+      {
+        origin,
+        destination,
+        date,
+        dest_anchor: destAnchor,
+      },
+      signal
+    );
+    sendApiSuccess(res, data);
     return;
   }
 

@@ -3,6 +3,7 @@ import type {
   HealthData,
   MealType,
   POIItem,
+  SelectedTrainTicket,
   StopItem,
   StopKind,
   TransportMode,
@@ -23,7 +24,7 @@ import {
   listCloudTrips,
   saveCloudTrip,
 } from '@/services/auth';
-import { recalculateBudget } from '@/utils/budget';
+import { recalculatePlanBudget } from '@/utils/budget';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
 import {
   optimizeDayStopsOrder,
@@ -389,6 +390,11 @@ export interface TripStoreState {
   autoAssignAllUnassignedStops: () => void;
   removeUnassignedStop: (unassignedStopId: string) => void;
   updateTripNotes: (notes: string) => void;
+  setOriginCity: (originCity: string) => void;
+  setSelectedTrainTicket: (
+    direction: 'outbound' | 'return',
+    ticket: SelectedTrainTicket | null
+  ) => void;
   updateStopMeta: (
     dayIndex: number,
     stopId: string,
@@ -479,6 +485,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       preferences: [],
       free_text_input: p.overall_suggestions?.slice(0, 200) || undefined,
       pace: p.days[0]?.pace ?? 'balanced',
+      origin_city: p.origin_city,
     };
     set({
       formPrefill: prefill,
@@ -822,7 +829,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       abortAllInFlightDayRoutes();
       const normalized: TripPlan = {
         ...plan,
-        budget: recalculateBudget(plan.days),
+        budget: recalculatePlanBudget(plan),
       };
       const ownerId = get().activeOwnerUserId;
       const isGuest = !ownerId;
@@ -901,7 +908,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       : get().undoStack;
     const normalized: TripPlan = {
       ...newPlan,
-      budget: recalculateBudget(newPlan.days),
+      budget: recalculatePlanBudget(newPlan),
       updated_at: new Date().toISOString(),
     };
     const nextSaved = persistAndArchiveForOwner(
@@ -979,7 +986,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextDay.stops.splice(stopIndex, 1);
     nextDay.route_segments = [];
 
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
 
     const nextSaved = persistAndArchiveForOwner(
@@ -1040,7 +1047,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       nextDay.stops.push(newStop);
     }
     nextDay.route_segments = [];
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
 
     const nextSaved = persistAndArchiveForOwner(
@@ -1090,7 +1097,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
     if (changedCount === 0) return;
 
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = persistAndArchiveForOwner(
       nextPlan,
@@ -1218,7 +1225,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const [moved] = nextDay.stops.splice(stopIndex, 1);
     nextDay.route_segments = [];
     nextPlan.unassigned_stops = [...(nextPlan.unassigned_stops ?? []), moved];
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
 
     const nextSaved = persistAndArchiveForOwner(
@@ -1263,7 +1270,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     nextPlan.unassigned_stops = (nextPlan.unassigned_stops ?? []).filter(
       (u) => u.id !== unassignedStopId
     );
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
 
     const nextSaved = persistAndArchiveForOwner(
@@ -1321,7 +1328,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
 
     nextPlan.unassigned_stops = [];
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
 
     const nextSaved = persistAndArchiveForOwner(
@@ -1383,6 +1390,52 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     set({ tripPlan: nextPlan, savedPlans: nextSaved });
   },
 
+  setOriginCity: (originCity) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const trimmed = originCity.trim();
+    if ((plan.origin_city ?? '') === trimmed) return;
+    const nextPlan = clonePlan(plan);
+    nextPlan.origin_city = trimmed || undefined;
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    set({ tripPlan: nextPlan, savedPlans: nextSaved });
+  },
+
+  setSelectedTrainTicket: (direction, ticket) => {
+    const plan = get().tripPlan;
+    if (!plan) return;
+    const prevSnapshot = clonePlan(plan);
+    const nextPlan = clonePlan(plan);
+    if (direction === 'outbound') {
+      nextPlan.selected_outbound_train = ticket ?? undefined;
+      if (ticket?.origin_city) nextPlan.origin_city = ticket.origin_city;
+    } else {
+      nextPlan.selected_return_train = ticket ?? undefined;
+      if (ticket?.destination_city) nextPlan.origin_city = ticket.destination_city;
+    }
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
+    nextPlan.updated_at = new Date().toISOString();
+    const nextSaved = persistAndArchiveForOwner(
+      nextPlan,
+      get().savedPlans,
+      get().activeOwnerUserId
+    );
+    const dirLabel = direction === 'outbound' ? '去程' : '返程';
+    set({
+      tripPlan: nextPlan,
+      savedPlans: nextSaved,
+      undoStack: [prevSnapshot, ...get().undoStack].slice(0, MAX_UNDO_STEPS),
+      toastNotice: ticket
+        ? `已将 ${ticket.trip}（${ticket.seat_label} ¥${ticket.seat_cost}）设为${dirLabel}并计入总预算`
+        : `已取消${dirLabel}车次绑定，预算已同步更新`,
+    });
+  },
+
   updateStopMeta: (dayIndex, stopId, patch) => {
     const plan = get().tripPlan;
     if (!plan) return;
@@ -1400,7 +1453,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         nextDay.pace ?? 'balanced'
       );
     }
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = persistAndArchiveForOwner(
       nextPlan,
@@ -1418,7 +1471,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     if (!nextDay || nextDay.transportation === mode) return;
 
     nextDay.transportation = mode;
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = persistAndArchiveForOwner(
       nextPlan,
@@ -1460,7 +1513,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       );
       nextDay.plan_variant = 'primary';
       nextDay.route_segments = [];
-      nextPlan.budget = recalculateBudget(nextPlan.days);
+      nextPlan.budget = recalculatePlanBudget(nextPlan);
       nextPlan.updated_at = new Date().toISOString();
       const nextSaved = persistAndArchiveForOwner(
         nextPlan,
@@ -1520,7 +1573,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     );
     nextDay.plan_variant = 'indoor_plan_b';
     nextDay.route_segments = [];
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = persistAndArchiveForOwner(
       nextPlan,
@@ -1628,7 +1681,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       nextPace
     );
     nextDay.route_segments = [];
-    nextPlan.budget = recalculateBudget(nextPlan.days);
+    nextPlan.budget = recalculatePlanBudget(nextPlan);
     nextPlan.updated_at = new Date().toISOString();
     const nextSaved = persistAndArchiveForOwner(
       nextPlan,
@@ -1665,7 +1718,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       const cleaned = clonePlan(plan);
       const target = cleaned.days.find((d) => d.day_index === dayIndex);
       if (target) target.route_segments = [];
-      cleaned.budget = recalculateBudget(cleaned.days);
+      cleaned.budget = recalculatePlanBudget(cleaned);
       const nextSaved = persistAndArchiveForOwner(
         cleaned,
         get().savedPlans,
@@ -1738,7 +1791,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           targetDay.pace ?? 'balanced'
         );
       }
-      updated.budget = recalculateBudget(updated.days);
+      updated.budget = recalculatePlanBudget(updated);
       updated.updated_at = new Date().toISOString();
       const nextSaved = persistAndArchiveForOwner(
         updated,
