@@ -487,9 +487,64 @@ export class MapController {
     return this.isProgrammaticMove;
   }
 
+  /** 3D 视角切换：3D 倾斜 24° / 2D 俯视 0° */
+  set3DView(enabled: boolean): void {
+    if (this.destroyed) return;
+    if (typeof this.map.setPitch === 'function') {
+      this.map.setPitch(enabled ? 24 : 0);
+    }
+  }
+
+  private previewTimer: number | null = null;
+  private previewing = false;
+
+  isPreviewing(): boolean {
+    return this.previewing;
+  }
+
+  /** 路线预览：依次将镜头飞到当天各站点（约 1.7 秒一站），结束后回调 */
+  startRoutePreview(day: DayPlan, onEnd?: () => void): void {
+    this.stopRoutePreview();
+    if (this.destroyed) return;
+    const stops = day.stops.filter((s) => isValidGcj02(s.location));
+    if (stops.length === 0) {
+      onEnd?.();
+      return;
+    }
+    this.previewing = true;
+    let idx = 0;
+    const visit = () => {
+      if (this.destroyed || !this.previewing) return;
+      const s = stops[idx];
+      this.isProgrammaticMove = true;
+      this.map.setZoomAndCenter(15, [s.location.lng, s.location.lat]);
+      this.callbacks.onSelectStop(s, day.day_index);
+      idx += 1;
+      if (idx >= stops.length) {
+        this.previewTimer = window.setTimeout(() => {
+          this.stopRoutePreview();
+          onEnd?.();
+        }, 1700);
+      } else {
+        this.previewTimer = window.setTimeout(visit, 1700);
+      }
+    };
+    visit();
+  }
+
+  stopRoutePreview(): void {
+    if (this.previewTimer !== null) {
+      window.clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    this.previewing = false;
+    this.isProgrammaticMove = false;
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.stopRoutePreview();
     this.clearSceneOverlays();
     this.map.destroy();
   }

@@ -44,6 +44,9 @@ export function appendBackendLog(
   };
   const line = `${JSON.stringify(entry)}\n`;
 
+  // 单测环境不落生产日志、不刷屏
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST) return;
+
   if (level === 'ERROR' || level === 'WARN') {
     console.error(`[${entry.ts}] [${level}] ${event}`, entry);
   }
@@ -67,18 +70,37 @@ export function appendBackendLog(
 export class BackendError extends Error {
   readonly code: ApiErrorCode;
   readonly httpStatus: number;
+  readonly retryAfterSec?: number;
 
-  constructor(code: ApiErrorCode, message: string, httpStatus = 400) {
+  constructor(
+    code: ApiErrorCode,
+    message: string,
+    httpStatus = 400,
+    opts?: { retryAfterSec?: number }
+  ) {
     super(message);
     this.name = 'BackendError';
     this.code = code;
     this.httpStatus = httpStatus;
+    this.retryAfterSec = opts?.retryAfterSec;
   }
+}
+
+// 每个请求一个关联 ID：响应头、错误体与日志用同一个，方便按 ID 追踪问题
+const requestIds = new WeakMap<ServerResponse, string>();
+
+export function setRequestId(res: ServerResponse, requestId: string): void {
+  requestIds.set(res, requestId);
+  if (!res.headersSent) res.setHeader('X-Request-Id', requestId);
+}
+
+export function getRequestId(res: ServerResponse): string | undefined {
+  return requestIds.get(res);
 }
 
 export function applyCorsHeaders(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
 
@@ -108,17 +130,27 @@ export function sendApiError(
   const isBackendErr = err instanceof BackendError;
   const status = isBackendErr ? err.httpStatus : 500;
   const code: ApiErrorCode = isBackendErr ? err.code : 'INTERNAL_ERROR';
-  const message =
-    err instanceof Error && err.message
-      ? err.message
-      : '服务器内部处理异常';
+  const requestId = getRequestId(res);
 
-  appendBackendLog('ERROR', 'api_request_error', {
+  // 未预期的内部异常只记日志，不把 SQL/堆栈/上游细节原样透给客户端
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const message = isBackendErr
+    ? err.message || '请求处理失败'
+    : '服务器内部处理异常，请稍后重试（可用响应头 X-Request-Id 反馈排查）';
+
+  if (isBackendErr && err.retryAfterSec) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(err.retryAfterSec))));
+  }
+  if (requestId) res.setHeader('X-Request-Id', requestId);
+
+  appendBackendLog(isBackendErr && status < 500 ? 'WARN' : 'ERROR', 'api_request_error', {
+    requestId,
     method: res.req?.method,
     url: res.req?.url,
     httpStatus: status,
     code,
-    message,
+    message: rawMessage || message,
+    ...(isBackendErr ? {} : { stack: err instanceof Error ? err.stack?.slice(0, 1200) : undefined }),
   });
 
   const payload: ApiResponse<null> = {

@@ -62,3 +62,26 @@ export function buildAmapNavigationUri(
     toName
   )}&mode=${amapMode}&policy=1&coordinate=gaode&callnative=1`;
 }
+
+/**
+ * 站点一键导航：只传终点（不传 from）→ 高德默认以用户当前位置为起点；
+ * 手机唤起高德 App 导航，PC 打开高德网页版路线规划（callnative=1）
+ */
+export function buildAmapNavigationToUri(
+  to: Location,
+  toName: string,
+  mode: TransportMode = 'driving'
+): string {
+  if (!isValidGcj02(to)) {
+    return `https://uri.amap.com/search?keyword=${encodeURIComponent(toName)}`;
+  }
+  const amapMode =
+    mode === 'walking'
+      ? 'walk'
+      : mode === 'subway' || mode === 'bus' || mode === 'transit'
+        ? 'bus'
+        : 'car';
+  return `https://uri.amap.com/navigation?to=${to.lng},${to.lat},${encodeURIComponent(
+    toName
+  )}&mode=${amapMode}&policy=1&coordinate=gaode&callnative=1`;
+}
