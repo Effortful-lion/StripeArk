@@ -374,6 +374,19 @@ export interface WeatherQuery {
 export interface AuthRegisterRequest {
   email: string;
   password: string;
+  /** 6 位数字邮箱验证码（QQ 邮箱注册，10 分钟内有效） */
+  code: string;
+}
+
+export interface AuthSendCodeRequest {
+  email: string;
+}
+
+export interface AuthSendCodeData {
+  /** 验证码有效期（秒），默认 600 */
+  expires_in: number;
+  /** 重发冷却时间（秒），默认 60 */
+  resend_after: number;
 }
 
 export interface AuthLoginRequest {
@@ -425,6 +438,7 @@ export interface TripSaveRequest {
 
 export const USER_API_ENDPOINTS = {
   REGISTER: '/api/auth/register',
+  SEND_CODE: '/api/auth/send-code',
   LOGIN: '/api/auth/login',
   ME: '/api/auth/me',
   PROFILE: '/api/user/profile',

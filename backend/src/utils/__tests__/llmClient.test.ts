@@ -115,7 +115,7 @@ describe('callChatCompletion 上游调用', () => {
     expect(calls).toBe(1);
   });
 
-  it('上游无响应触发单次超时，并在重试耗尽后返回 LLM_TIMEOUT(504)', async () => {
+  it('上游无响应触发超时后返回 LLM_TIMEOUT(504)（剩余预算不足时不盲目重试）', async () => {
     let calls = 0;
     await startStub(
       (_req, res) => {
@@ -124,9 +124,11 @@ describe('callChatCompletion 上游调用', () => {
           if (res.destroyed || res.writableEnded) return;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(okBody('太迟了'));
-        }, 400);
+        }, 6000);
         res.on('close', () => clearTimeout(timer));
       },
+      // llmClient 对单次请求预算有 5000ms 下限（Math.max(5_000, ...)），
+      // 100ms 配置会被抬到 5000ms；总耗时已超过整体预算 45%，不应再重试。
       { LLM_TIMEOUT_MS: '100', LLM_MAX_RETRIES: '1', LLM_RETRY_BASE_DELAY_MS: '5' }
     );
 
@@ -138,10 +140,10 @@ describe('callChatCompletion 上游调用', () => {
       const e = err as BackendError;
       expect(e.code).toBe('LLM_TIMEOUT');
       expect(e.httpStatus).toBe(504);
-      expect(e.message).toContain('已尝试 2 次');
+      expect(e.message).toContain('已尝试 1 次');
     }
-    expect(calls).toBe(2);
-  });
+    expect(calls).toBe(1);
+  }, 15000);
 
   it('调用方主动取消后立即停止，不再重试', async () => {
     let calls = 0;

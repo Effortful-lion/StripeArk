@@ -68,6 +68,20 @@ export interface AppConfig {
   llmMaxConcurrency: number;
   /** 是否采信 X-Forwarded-For（部署在可信反向代理后时开启） */
   trustProxy: boolean;
+  /** QQ 邮箱 SMTP 配置（真实发信；凭据只通过环境变量读取，禁止硬编码/打印） */
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPass: string;
+  smtpFrom: string;
+  /** 邮箱验证码策略 */
+  emailCodeTtlMinutes: number;
+  emailCodeResendCooldownSeconds: number;
+  emailCodeMaxAttempts: number;
+  emailCodeHourlyLimit: number;
+  emailCodeDailyLimit: number;
+  emailCodeIpRateLimitPerMin: number;
 }
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
@@ -78,9 +92,20 @@ function envInt(name: string, fallback: number, min: number, max: number): numbe
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
+function envBool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const v = raw.trim().toLowerCase();
+  if (['0', 'false', 'no', 'off'].includes(v)) return false;
+  if (['1', 'true', 'yes', 'on'].includes(v)) return true;
+  return fallback;
+}
+
 export function getConfig(): AppConfig {
   const rawPort = Number(process.env.PORT || 8000);
   const cacheRel = (process.env.SQLITE_CACHE_PATH || './data/amap_cache.sqlite').trim();
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpFrom = (process.env.SMTP_FROM || '').trim() || smtpUser;
   return {
     host: (process.env.HOST || '0.0.0.0').trim(),
     port: Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 8000,
@@ -105,6 +130,19 @@ export function getConfig(): AppConfig {
     llmChatDailyLimit: envInt('LLM_DAILY_CHAT_LIMIT', 100, 1, 100_000),
     llmMaxConcurrency: envInt('LLM_MAX_CONCURRENCY', 4, 1, 1000),
     trustProxy: ['1', 'true', 'yes'].includes((process.env.TRUST_PROXY || '').trim().toLowerCase()),
+    smtpHost: (process.env.SMTP_HOST || 'smtp.qq.com').trim() || 'smtp.qq.com',
+    smtpPort: envInt('SMTP_PORT', 465, 1, 65535),
+    smtpSecure: envBool('SMTP_SECURE', true),
+    smtpUser,
+    // 不 trim 授权码，避免复制粘贴带入空格被误判；空串视为未配置
+    smtpPass: (process.env.SMTP_PASS || '').trim(),
+    smtpFrom,
+    emailCodeTtlMinutes: envInt('EMAIL_CODE_TTL_MINUTES', 10, 1, 1440),
+    emailCodeResendCooldownSeconds: envInt('EMAIL_CODE_RESEND_COOLDOWN_SECONDS', 60, 0, 86_400),
+    emailCodeMaxAttempts: envInt('EMAIL_CODE_MAX_ATTEMPTS', 5, 1, 20),
+    emailCodeHourlyLimit: envInt('EMAIL_CODE_HOURLY_LIMIT', 5, 1, 10_000),
+    emailCodeDailyLimit: envInt('EMAIL_CODE_DAILY_LIMIT', 10, 1, 10_000),
+    emailCodeIpRateLimitPerMin: envInt('EMAIL_CODE_IP_RATE_LIMIT_PER_MIN', 10, 1, 10_000),
   };
 }
 
@@ -114,4 +152,16 @@ export function isAmapReady(cfg = getConfig()): boolean {
 
 export function isLlmReady(cfg = getConfig()): boolean {
   return Boolean(cfg.llmApiKey && !PLACEHOLDERS.has(cfg.llmApiKey));
+}
+
+export function isSmtpReady(cfg = getConfig()): boolean {
+  return Boolean(
+    cfg.smtpHost &&
+      cfg.smtpPort > 0 &&
+      cfg.smtpUser &&
+      cfg.smtpPass &&
+      cfg.smtpFrom &&
+      !PLACEHOLDERS.has(cfg.smtpUser) &&
+      !PLACEHOLDERS.has(cfg.smtpPass)
+  );
 }

@@ -119,12 +119,24 @@ describe('其他接口入参校验', () => {
     expect(e.message).toContain('points.0.lng');
   });
 
-  it('注册邮箱格式与密码长度校验', () => {
-    expect(() => parseBody(authRegisterRequestSchema, { email: 'not-an-email', password: '123456' })).toThrow();
-    expect(() => parseBody(authRegisterRequestSchema, { email: 'a@b.com', password: '123' })).toThrow();
-    expect(parseBody<{ email: string }>(authRegisterRequestSchema, { email: ' a@b.com ', password: '123456' }).email).toBe(
-      'a@b.com'
-    );
+  it('注册仅允许 QQ 邮箱并校验密码与验证码', () => {
+    expect(() =>
+      parseBody(authRegisterRequestSchema, { email: 'not-an-email', password: '123456', code: '123456' })
+    ).toThrow();
+    expect(() =>
+      parseBody(authRegisterRequestSchema, { email: 'a@b.com', password: '123456', code: '123456' })
+    ).toThrow();
+    expect(() =>
+      parseBody(authRegisterRequestSchema, { email: 'user@qq.com', password: '123', code: '123456' })
+    ).toThrow();
+    expect(() => parseBody(authRegisterRequestSchema, { email: 'user@qq.com', password: '123456' })).toThrow();
+    const parsed = parseBody<{ email: string; code: string }>(authRegisterRequestSchema, {
+      email: ' User@QQ.COM ',
+      password: '123456',
+      code: ' 123456 ',
+    });
+    expect(parsed.email).toBe('user@qq.com');
+    expect(parsed.code).toBe('123456');
   });
 
   it('偏好档案：非法交通方式/空类别拒绝，未知字段被剔除', () => {

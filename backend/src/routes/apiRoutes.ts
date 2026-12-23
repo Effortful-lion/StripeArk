@@ -12,6 +12,8 @@ import {
   USER_API_ENDPOINTS,
   type AuthLoginRequest,
   type AuthRegisterRequest,
+  type AuthSendCodeData,
+  type AuthSendCodeRequest,
   type TripSaveRequest,
 } from '../../../shared/protocol.ts';
 import {
@@ -37,6 +39,7 @@ import {
 import {
   authLimiter,
   chatDailyQuota,
+  emailCodeIpLimiter,
   enforceLimit,
   enforcePlanQuotaOrAuth,
   getClientIp,
@@ -45,6 +48,7 @@ import {
   resolveIdentity,
 } from '../utils/rateLimit.ts';
 import {
+  authSendCodeRequestSchema,
   authLoginRequestSchema,
   authRegisterRequestSchema,
   parseBody,
@@ -67,9 +71,11 @@ import {
   loginUser,
   registerUser,
   saveTrip,
+  sendEmailVerificationCode,
   updateProfile,
   verifyJwt,
 } from '../services/userStore.ts';
+import { MailerError } from '../services/mailer.ts';
 
 const POI_DETAIL_PREFIX = '/api/map/poi/';
 
@@ -277,12 +283,40 @@ export async function dispatchApiRequest(
   }
 
   // ============ 扩展协议：用户模块 v2 ============
+  // [U1] POST /api/auth/send-code —— 向 QQ 邮箱发送注册验证码（未登录可调用）
+  if (method === 'POST' && pathname === USER_API_ENDPOINTS.SEND_CODE) {
+    enforceLimit(
+      emailCodeIpLimiter,
+      `email-code:${getClientIp(req)}`,
+      '验证码发送请求过于频繁'
+    );
+    const rawBody = await readJsonBody<unknown>(req);
+    const body = parseBody<AuthSendCodeRequest>(authSendCodeRequestSchema, rawBody);
+    try {
+      const data: AuthSendCodeData = await sendEmailVerificationCode(body.email);
+      sendApiSuccess(res, data, '验证码已发送');
+    } catch (err) {
+      if (err instanceof MailerError) {
+        if (err.code === 'SMTP_NOT_CONFIGURED') {
+          throw new BackendError(
+            'MISSING_CONFIG',
+            '邮箱服务未配置，暂时无法发送验证码，请稍后重试',
+            503
+          );
+        }
+        throw new BackendError('INTERNAL_ERROR', '验证码邮件发送失败，请稍后重试', 502);
+      }
+      throw err;
+    }
+    return;
+  }
+
   // [U1] POST /api/auth/register
   if (method === 'POST' && pathname === USER_API_ENDPOINTS.REGISTER) {
     enforceLimit(authLimiter, `auth:${getClientIp(req)}`, '注册/登录请求过于频繁');
     const rawBody = await readJsonBody<unknown>(req);
     const body = parseBody<AuthRegisterRequest>(authRegisterRequestSchema, rawBody);
-    sendApiSuccess(res, registerUser(body.email, body.password), '注册成功');
+    sendApiSuccess(res, registerUser(body.email, body.password, body.code), '注册成功');
     return;
   }
 
