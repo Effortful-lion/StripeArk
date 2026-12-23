@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useChatStore } from '@/stores/chatStore';
 import { useTripStore } from '@/stores/tripStore';
+import { UsagePolicyModal } from './UsagePolicyModal';
 
 export const ChatAssistantPanel: React.FC = () => {
   const messages = useChatStore((s) => s.messages);
@@ -29,6 +30,8 @@ export const ChatAssistantPanel: React.FC = () => {
 
   const [input, setInput] = useState('');
   const [expanded, setExpanded] = useState(true);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const chatLimit = useTripStore((s) => s.healthStatus?.usage_policy?.llm_daily_chat_limit ?? 100);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
   if (!tripPlan) return null;
@@ -204,6 +207,17 @@ export const ChatAssistantPanel: React.FC = () => {
           </button>
         )}
       </form>
+      <div className="px-4 pb-2.5 -mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-relaxed text-slate-400">
+        <span>AI 调行程额度：每身份每 24 小时 {chatLimit} 次（失败尝试也计次，并发满载被拒不计）；模型超时会自动重试。</span>
+        <button
+          type="button"
+          onClick={() => setUsageOpen(true)}
+          className="font-medium text-blue-600 hover:underline shrink-0"
+        >
+          查看使用须知
+        </button>
+      </div>
+      <UsagePolicyModal open={usageOpen} onClose={() => setUsageOpen(false)} />
     </div>
   );
 };

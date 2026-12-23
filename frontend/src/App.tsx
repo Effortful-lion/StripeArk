@@ -1,19 +1,34 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AuthModal } from '@/components/AuthModal';
 import { LeftWorkspace } from '@/components/LeftWorkspace';
 import { MapCanvas } from '@/components/MapCanvas';
 import { PlanFormModal } from '@/components/PlanFormModal';
 import { PoiDetailDrawer } from '@/components/PoiDetailDrawer';
 import { PoiSearchModal } from '@/components/PoiSearchModal';
 import { SavedPlansDrawer } from '@/components/SavedPlansDrawer';
+import { ShareView } from '@/components/ShareView';
 import { TopStatusBar } from '@/components/TopStatusBar';
+import type { TripPlan } from '@/types/protocol';
 import { useChatStore } from '@/stores/chatStore';
+import { useAuthStore } from '@/stores/authStore';
 import { useTripStore } from '@/stores/tripStore';
+import { clearShareHash, decodeSharePlan, SHARE_HASH_PREFIX } from '@/utils/sharePlan';
 
 export const App: React.FC = () => {
   const toastNotice = useTripStore((s) => s.toastNotice);
   const setToastNotice = useTripStore((s) => s.setToastNotice);
   const currentPlanId = useTripStore((s) => s.tripPlan?.plan_id);
+  const syncCloudTrips = useTripStore((s) => s.syncCloudTrips);
   const prevPlanIdRef = useRef<string | undefined>(currentPlanId);
+  const initAuth = useAuthStore((s) => s.initAuth);
+  const authModalOpen = useAuthStore((s) => s.authModalOpen);
+  const setAuthModalOpen = useAuthStore((s) => s.setAuthModalOpen);
+  const onAuthSuccess = useAuthStore((s) => s.onAuthSuccess);
+  const [sharePlan, setSharePlan] = useState<TripPlan | null>(null);
+
+  useEffect(() => {
+    void initAuth().then(() => syncCloudTrips());
+  }, [initAuth, syncCloudTrips]);
 
   useEffect(() => {
     if (!toastNotice) return;
@@ -30,6 +45,39 @@ export const App: React.FC = () => {
     }
     prevPlanIdRef.current = currentPlanId;
   }, [currentPlanId]);
+
+  // 分享链接：URL hash 带 #share=... 时解码进入只读查看
+  useEffect(() => {
+    const handleHash = () => {
+      const h = window.location.hash;
+      if (!h.startsWith(SHARE_HASH_PREFIX)) {
+        setSharePlan(null);
+        return;
+      }
+      void decodeSharePlan(h.slice(SHARE_HASH_PREFIX.length)).then((p) => {
+        if (p) setSharePlan(p);
+        else {
+          setSharePlan(null);
+          setToastNotice('分享链接无效或已损坏');
+        }
+      });
+    };
+    handleHash();
+    window.addEventListener('hashchange', handleHash);
+    return () => window.removeEventListener('hashchange', handleHash);
+  }, [setToastNotice]);
+
+  if (sharePlan) {
+    return (
+      <ShareView
+        plan={sharePlan}
+        onExit={() => {
+          clearShareHash();
+          setSharePlan(null);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 print-full-width">
@@ -50,6 +98,11 @@ export const App: React.FC = () => {
       <PoiSearchModal />
       <PoiDetailDrawer />
       <SavedPlansDrawer />
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={() => void onAuthSuccess().then(() => syncCloudTrips())}
+      />
 
       {/* 轻量全局操作反馈 Toast */}
       {toastNotice && (

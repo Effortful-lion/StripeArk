@@ -45,6 +45,8 @@ export type ApiErrorCode =
   | 'AMAP_RATE_LIMIT'
   | 'AMAP_UPSTREAM_ERROR'
   | 'LLM_UPSTREAM_ERROR'
+  | 'LLM_TIMEOUT'
+  | 'RATE_LIMITED'
   | 'INTERNAL_ERROR';
 
 export interface ApiResponse<T> {
@@ -215,10 +217,23 @@ export interface TripPlan {
 
 // ==================== 7 个接口入参与出参定义 ====================
 
+/** 当前生效的使用额度与限流参数（由后端环境变量配置，前端「使用须知」按此展示真实数字） */
+export interface UsagePolicy {
+  llm_timeout_ms: number;
+  llm_max_retries: number;
+  llm_daily_plan_limit: number;
+  llm_daily_chat_limit: number;
+  llm_max_concurrency: number;
+  auth_rate_limit_per_min: number;
+  map_rate_limit_per_min: number;
+}
+
 export interface HealthData {
   ok: boolean;
   llm_ready: boolean;
   amap_ready: boolean;
+  /** 扩展字段（可选，兼容旧客户端）：当前生效的额度与限流配置 */
+  usage_policy?: UsagePolicy;
 }
 
 export interface TripPlanRequest {
@@ -291,3 +306,66 @@ export interface POIDetail extends POIItem {
 export interface WeatherQuery {
   city: string;
 }
+
+// ==================== 扩展协议：用户模块 v2（2026-12-22）====================
+// 原有 7 个接口保持冻结不变；以下为扩展能力，新增接口必须版本化追加，不改已有接口形状。
+
+export interface AuthRegisterRequest {
+  email: string;
+  password: string;
+}
+
+export interface AuthLoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  created_at: string;
+}
+
+export interface AuthData {
+  token: string;
+  user: AuthUser;
+}
+
+/** 自定义偏好条目：任意类别（吃辣否 / 晕车否 / 同行人 / 忌口……）的自由键值 */
+export interface CustomPrefItem {
+  label: string;
+  value: string;
+}
+
+export interface UserProfile {
+  preferences: string[];
+  accommodation: string;
+  transportation: TransportMode;
+  favorite_cities: string[];
+  companion_note?: string;
+  /** 自定义偏好（任意类别自由填写） */
+  custom_prefs?: CustomPrefItem[];
+  updated_at: string;
+}
+
+export interface TripRecord {
+  id: string;
+  user_id: string;
+  plan: TripPlan;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TripSaveRequest {
+  plan: TripPlan;
+  title?: string;
+}
+
+export const USER_API_ENDPOINTS = {
+  REGISTER: '/api/auth/register',
+  LOGIN: '/api/auth/login',
+  ME: '/api/auth/me',
+  PROFILE: '/api/user/profile',
+  TRIPS: '/api/trips',
+} as const;

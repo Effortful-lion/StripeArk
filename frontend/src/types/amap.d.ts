@@ -44,6 +44,9 @@ export interface AMapMapInstance {
   ) => void;
   setZoomAndCenter: (zoom: number, center: [number, number], immediately?: boolean) => void;
   panTo: (center: [number, number]) => void;
+  setPitch?: (pitch: number) => void;
+  getPitch?: () => number;
+  setZoom?: (zoom: number) => void;
   addControl: (control: unknown) => void;
   on: (event: string, handler: () => void) => void;
   destroy: () => void;

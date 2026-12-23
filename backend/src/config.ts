@@ -47,6 +47,33 @@ export interface AppConfig {
   llmBaseUrl: string;
   llmModel: string;
   sqliteCachePath: string;
+  jwtSecret: string;
+  /** 单次大模型调用超时（毫秒） */
+  llmTimeoutMs: number;
+  /** 大模型调用失败后的最大重试次数（不含首次） */
+  llmMaxRetries: number;
+  /** 退避基数（毫秒），第 n 次重试等待 base * 2^(n-1) */
+  llmRetryBaseDelayMs: number;
+  /** 登录/注册接口每 IP 每分钟上限 */
+  authRateLimitPerMin: number;
+  /** 地图接口每 IP 每分钟上限 */
+  mapRateLimitPerMin: number;
+  /** 每身份每 24 小时 AI 生成行程次数上限 */
+  llmPlanDailyLimit: number;
+  /** 每身份每 24 小时 AI 对话改行程次数上限 */
+  llmChatDailyLimit: number;
+  /** 同时执行的大模型请求上限 */
+  llmMaxConcurrency: number;
+  /** 是否采信 X-Forwarded-For（部署在可信反向代理后时开启） */
+  trustProxy: boolean;
+}
+
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
 export function getConfig(): AppConfig {
@@ -65,6 +92,16 @@ export function getConfig(): AppConfig {
     sqliteCachePath: path.isAbsolute(cacheRel)
       ? cacheRel
       : path.resolve(BACKEND_ROOT, cacheRel),
+    jwtSecret: (process.env.JWT_SECRET || '').trim(),
+    llmTimeoutMs: envInt('LLM_TIMEOUT_MS', 60_000, 100, 600_000),
+    llmMaxRetries: envInt('LLM_MAX_RETRIES', 1, 0, 5),
+    llmRetryBaseDelayMs: envInt('LLM_RETRY_BASE_DELAY_MS', 800, 0, 30_000),
+    authRateLimitPerMin: envInt('AUTH_RATE_LIMIT_PER_MIN', 20, 1, 10_000),
+    mapRateLimitPerMin: envInt('MAP_RATE_LIMIT_PER_MIN', 180, 1, 100_000),
+    llmPlanDailyLimit: envInt('LLM_DAILY_PLAN_LIMIT', 20, 1, 10_000),
+    llmChatDailyLimit: envInt('LLM_DAILY_CHAT_LIMIT', 100, 1, 100_000),
+    llmMaxConcurrency: envInt('LLM_MAX_CONCURRENCY', 4, 1, 1000),
+    trustProxy: ['1', 'true', 'yes'].includes((process.env.TRUST_PROXY || '').trim().toLowerCase()),
   };
 }
 

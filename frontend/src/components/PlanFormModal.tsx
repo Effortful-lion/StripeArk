@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
+import { Calendar, Info, Loader2, MapPin, Sparkles, StopCircle, X } from 'lucide-react';
 import type { TransportMode, TripPlanRequest } from '@/types/protocol';
 import { useTripStore } from '@/stores/tripStore';
+import { useAuthStore } from '@/stores/authStore';
+import { UsagePolicyModal } from './UsagePolicyModal';
+import { loadPrefsMemory, savePrefsMemory } from '@/utils/prefsMemory';
+import { ACCOMMODATION_OPTIONS, HOT_CITIES, PREFERENCE_TAGS } from '@/utils/travelOptions';
 import {
   addDaysToDate,
   clampTravelDays,
@@ -10,19 +14,6 @@ import {
   MAX_TRAVEL_DAYS,
   MIN_TRAVEL_DAYS,
 } from '@/utils/format';
-
-const HOT_CITIES = ['泉州', '杭州', '成都', '西安', '厦门', '北京', '苏州', '重庆'];
-const ACCOMMODATION_OPTIONS = ['经济型酒店', '舒适型酒店', '特色古城民宿', '高档度假酒店'];
-const PREFERENCE_TAGS = [
-  '历史文化',
-  '地道美食',
-  '自然风光',
-  '轻松不特种兵',
-  '室内博物馆',
-  '街巷烟火气',
-  '摄影出片',
-  '亲子友好',
-];
 
 const AMBIGUOUS_MARKER = '请点击你要去的具体位置：';
 
@@ -48,17 +39,19 @@ function parseAmbiguousCandidates(errMsg: string | null): {
 
 export const PlanFormModal: React.FC = () => {
   const isOpen = useTripStore((s) => s.isFormModalOpen);
+  const formPrefill = useTripStore((s) => s.formPrefill);
+  const setFormPrefill = useTripStore.setState;
   const tripPlan = useTripStore((s) => s.tripPlan);
   const isGenerating = useTripStore((s) => s.isGeneratingPlan);
   const stageLabel = useTripStore((s) => s.generatingStageLabel);
   const planError = useTripStore((s) => s.planError);
-  const useMockMode = useTripStore((s) => s.useMockMode);
-  const healthStatus = useTripStore((s) => s.healthStatus);
+  const usagePolicy = useTripStore((s) => s.healthStatus?.usage_policy);
 
   const setFormModalOpen = useTripStore((s) => s.setFormModalOpen);
   const generatePlan = useTripStore((s) => s.generatePlan);
   const cancelPlanGeneration = useTripStore((s) => s.cancelPlanGeneration);
-  const toggleMockMode = useTripStore((s) => s.toggleMockMode);
+  const profile = useAuthStore((s) => s.profile);
+  const updateProfile = useAuthStore((s) => s.updateProfile);
 
   const today = getTodayDateStr();
   const initialDays = clampTravelDays(tripPlan?.travel_days || 2);
@@ -72,6 +65,8 @@ export const PlanFormModal: React.FC = () => {
   const [accommodation, setAccommodation] = useState('舒适型酒店');
   const [preferences, setPreferences] = useState<string[]>(['历史文化', '地道美食']);
   const [freeText, setFreeText] = useState('');
+  const [memoryHint, setMemoryHint] = useState('');
+  const [usageOpen, setUsageOpen] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -80,6 +75,38 @@ export const PlanFormModal: React.FC = () => {
       setTravelDays(safeDays);
       setStartDate(safeStart);
       setEndDate(addDaysToDate(safeStart, safeDays - 1));
+      // 一键复用历史行程：优先使用预填参数
+      if (formPrefill) {
+        setCity(formPrefill.city);
+        setStartDate(formPrefill.start_date);
+        setTravelDays(formPrefill.travel_days);
+        setEndDate(formPrefill.end_date);
+        setTransportation(formPrefill.transportation);
+        setAccommodation(formPrefill.accommodation);
+        if (formPrefill.preferences.length > 0) setPreferences(formPrefill.preferences);
+        setFreeText(formPrefill.free_text_input || '');
+        setFormPrefill({ formPrefill: null });
+      } else if (profile) {
+      // 登录后用用户档案预填偏好/住宿/交通方式
+        if (profile.accommodation) setAccommodation(profile.accommodation);
+        if (profile.transportation) setTransportation(profile.transportation);
+        if (Array.isArray(profile.preferences) && profile.preferences.length > 0) {
+          setPreferences(profile.preferences);
+        }
+        if (Array.isArray(profile.favorite_cities) && profile.favorite_cities.length > 0 && !tripPlan) {
+          setCity(profile.favorite_cities[0]);
+        }
+        setMemoryHint('');
+      } else {
+        // C1 偏好自动沉淀（未登录本地记忆）：按上次表单选择预填
+        const mem = loadPrefsMemory();
+        if (mem) {
+          if (mem.preferences.length > 0) setPreferences(mem.preferences);
+          if (mem.accommodation) setAccommodation(mem.accommodation);
+          if (mem.transportation) setTransportation(mem.transportation);
+          setMemoryHint('已按你上次的偏好预填，可随时修改');
+        }
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
@@ -132,7 +159,20 @@ export const PlanFormModal: React.FC = () => {
       free_text_input: freeText.trim() || undefined,
     };
 
-    await generatePlan(payload);
+    const ok = await generatePlan(payload);
+    if (ok) {
+      // C1 偏好自动沉淀：记住本次选择（未登录也能记住，登录后另存云端档案）
+      savePrefsMemory(payload);
+    }
+    // 登录后把本次表单偏好沉淀到用户档案（不阻塞主流程）
+    if (useAuthStore.getState().user) {
+      void updateProfile({
+        preferences,
+        accommodation,
+        transportation,
+        favorite_cities: Array.from(new Set([...profile?.favorite_cities?.slice(0, 4) ?? [], cleanCity])).slice(0, 5),
+      }).catch(() => {});
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -146,8 +186,14 @@ export const PlanFormModal: React.FC = () => {
     void submitWithCity(normalizedDest);
   };
 
-  const isBackendDisconnected = !healthStatus?.ok;
   const ambiguousInfo = parseAmbiguousCandidates(planError);
+  const planLimit = usagePolicy?.llm_daily_plan_limit ?? 20;
+  const retryCount = usagePolicy?.llm_max_retries ?? 1;
+  const timeoutLabel = usagePolicy
+    ? usagePolicy.llm_timeout_ms >= 1000
+      ? `${Math.round(usagePolicy.llm_timeout_ms / 1000)} 秒`
+      : `${usagePolicy.llm_timeout_ms} 毫秒`
+    : '60 秒';
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 no-print">
@@ -175,6 +221,11 @@ export const PlanFormModal: React.FC = () => {
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+          {memoryHint && (
+            <div className="rounded-xl bg-violet-50 border border-violet-200 px-3 py-2 text-[11px] text-violet-800">
+              {memoryHint}
+            </div>
+          )}
           {/* 目的地输入 + 热门快捷城市 */}
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -274,6 +325,7 @@ export const PlanFormModal: React.FC = () => {
                 <option value="subway">地铁优先（无地铁自动转公交）</option>
                 <option value="bus">纯公交出行（不乘地铁）</option>
                 <option value="walking">步行漫游 Citywalk（虚线步道）</option>
+                <option value="transit">公共交通综合（地铁+公交）</option>
               </select>
             </div>
             <div>
@@ -359,23 +411,35 @@ export const PlanFormModal: React.FC = () => {
             </div>
           )}
 
-          {/* 常规错误反馈与 Mock 备用入口 */}
+          {/* 常规错误反馈 */}
           {planError && !ambiguousInfo && (
             <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700 space-y-2 leading-relaxed">
               <div>生成失败：{planError}</div>
-              {!useMockMode && (
+              {!isGenerating && (
                 <button
                   type="button"
-                  onClick={() => void toggleMockMode(true)}
-                  className="inline-flex items-center px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-700 font-semibold hover:bg-red-100/50"
+                  onClick={() => void submitWithCity(city)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-700 font-semibold hover:bg-red-100/50"
                 >
-                  {isBackendDisconnected
-                    ? '后端服务未连接？一键切至 Mock 演示模式预览'
-                    : '上游接口受限时，可临时切至 Mock 演示模式预览'}
+                  重试一次
                 </button>
               )}
             </div>
           )}
+
+          {/* 额度与超时明文说明（避免被误认为故障） */}
+          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
+            <Info className="w-3 h-3 inline-block mr-1 -mt-0.5 text-slate-400" />
+            <b className="font-semibold text-slate-600">AI 规划额度：</b>每身份每 24 小时 {planLimit} 次；失败尝试也计 1 次，并发满载被拒不计。单次模型调用超时 {timeoutLabel}
+            {retryCount > 0 ? `，会自动重试最多 ${retryCount} 次` : '，不自动重试'}。
+            <button
+              type="button"
+              onClick={() => setUsageOpen(true)}
+              className="ml-1 font-semibold text-blue-600 hover:underline"
+            >
+              查看完整规则
+            </button>
+          </div>
 
           {/* 生成中状态条与主动取消 */}
           {isGenerating ? (
@@ -416,6 +480,7 @@ export const PlanFormModal: React.FC = () => {
           )}
         </form>
       </div>
+      <UsagePolicyModal open={usageOpen} onClose={() => setUsageOpen(false)} />
     </div>
   );
 };
