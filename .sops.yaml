@@ -1,0 +1,4 @@
+# SOPS 加密规则：公钥可公开，私钥在 ~/.config/sops/age/keys.txt（永不入库）
+creation_rules:
+  - path_regex: secrets/.*\.(yaml|yml|env|json)$
+    age: age1xaugj8p7hsu3qr0q2gvp0hfhf6ddy06ekh4qw54qgagys8zfjctqzq8dhg

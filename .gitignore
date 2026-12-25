@@ -12,3 +12,10 @@ dist/
 *.sqlite-wal
 backend/data/
 .DS_Store
+
+# ===== 密钥与明文凭据（只提交 secrets/*.age 密文）=====
+相关key准备.md
+**/相关key准备.md
+*.key
+keys.txt
+!secrets/*.age
