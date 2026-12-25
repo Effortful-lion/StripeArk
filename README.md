@@ -20,7 +20,9 @@
 2. `backend/.env` 或 `backend/.env.local`：按 `backend/.env.example` 填写——
    - `AMAP_WEB_SERVICE_KEY`：高德 Web 服务 Key；
    - `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`：OpenAI 兼容大模型接口；
-   - `JWT_SECRET`：登录 JWT 签名密钥（用随机长字符串）。
+   - `LLM_FALLBACK_API_KEY`、`LLM_FALLBACK_BASE_URL`、`LLM_FALLBACK_MODEL`：云端兜底模型（可选；不配则本地模型失败时返回明确错误，不会静默降级）；
+   - `JWT_SECRET`：登录 JWT 签名密钥（用随机长字符串）；
+   - `SMTP_USER`、`SMTP_PASS`、`SMTP_FROM`：QQ 邮箱 SMTP，注册验证码邮件必需。
 
 真实密钥只写在被 `.gitignore` 忽略的 `.env` / `.env.local` 中，不提交到仓库。
 
@@ -44,10 +46,10 @@ bash ./dev.sh
 
 | 项目 | 默认规则 | 次数是否扣除 |
 |---|---|---|
-| AI 生成行程 | 每身份滚动 24 小时 **20 次** | 按尝试计次，失败/超时也计 1 次；参数校验失败、并发满载被拒不计 |
-| AI 对话调行程 | 每身份滚动 24 小时 **100 次** | 同上 |
+| AI 生成行程 | 每身份滚动 24 小时 **20 次** | 仅产出有效行程计 1 次；失败、超时、取消自动退还，不扣次数；参数校验失败、并发满载被拒不扣 |
+| AI 对话调行程 | 每身份滚动 24 小时 **100 次** | 同上，失败自动退还 |
 | AI 并发池 | 全站同时最多 **4 个** AI 请求 | 满载立即提示「当前使用 AI 规划的用户较多，请稍等几秒再试」，**不扣次数** |
-| 单次大模型调用 | 超时 **60 秒**，失败最多自动重试 **1 次**（共 2 次尝试） | 重试不重复扣用户次数，但上游不稳定时总耗时可能变长 |
+| 单次大模型调用 | 超时 **360 秒**（`LLM_TIMEOUT_MS` 可调），失败最多自动重试 **1 次**（共 2 次尝试） | 重试与最终失败均不扣次数 |
 | 登录 / 注册 | 每 IP 每分钟 **20 次**（错误密码也计） | 与 AI 额度独立；多人共用出口 IP 会共享 |
 | 地图接口 | 每身份每分钟 **180 次** | 与 AI 额度独立 |
 
@@ -59,9 +61,9 @@ bash ./dev.sh
 
 ## 工程加固与验证（近期）
 
-- 前后端均接入 Vitest：`cd backend && npm test`（25 条）、`cd frontend && npm test`（10 条）。
+- 前后端均接入 Vitest：`cd backend && npm test`（81 条）、`cd frontend && npm test`（37 条）。
 - 全部写接口接入 zod 运行时入参校验；错误响应带请求关联 ID `X-Request-Id`，内部异常详情只进日志。
-- 大模型调用带独立超时、有限退避重试、取消传播与结构化用量日志（`backend/data/backend.log` 的 `llm_call` / `llm_retry` / `llm_call_failed` / `llm_call_cancelled`）。
+- 大模型调用带独立超时、有限退避重试、取消传播与结构化用量日志（`backend/data/backend.log` 的 `llm_call` / `llm_retry` / `llm_call_failed` / `llm_call_cancelled`）；本地模型输出失效（HTTP 失败、无 `tool_calls`、参数 JSON 非法、行程结构校验失败、输出被截断）时同轮自动切换 `LLM_FALLBACK_*` 云端模型，SSE 会带上 `model_source` 与 `fallback_reason`。
 - 工程加固第一批证据：[docs/交接证据/工程加固第一批-测试校验与防护-20261223.md](docs/交接证据/工程加固第一批-测试校验与防护-20261223.md)。
 
 ## 其它文档
