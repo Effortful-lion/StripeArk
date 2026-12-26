@@ -50,6 +50,7 @@ import {
   checkInputGuardrail,
   enforceAllowedDayMutations,
   isToolAllowedForSkill,
+  pickMissingPrevStops,
   sanitizeAssistantOutput,
   sanitizeUntrustedPoiText,
 } from './guardrails.ts';
@@ -588,6 +589,8 @@ async function materializeDaysFromSubmission(params: {
   accommodationLabel: string;
   registry: CandidateRegistry;
   previousDays?: DayPlan[];
+  /** 用户未要求删点时，把模型漏掉的原有站点原样补回，避免"越改越少" */
+  preservePrevStops?: boolean;
   signal?: AbortSignal;
   onStage?: (stage: string) => void;
 }): Promise<DayPlan[]> {
@@ -604,6 +607,7 @@ async function materializeDaysFromSubmission(params: {
     accommodationLabel,
     registry,
     previousDays,
+    preservePrevStops,
     signal,
     onStage,
   } = params;
@@ -782,6 +786,46 @@ async function materializeDaysFromSubmission(params: {
         is_indoor: indoorFlag,
         alt_indoor_stop: prevExistingStop?.alt_indoor_stop,
       });
+    }
+
+    // 代码级「不可静默删点」：用户没要求删景点时，目标天站点数不得比原行程少，
+    // 把模型漏掉的原有站点按原时段顺序补回（替换/调序等未减点的改动不受影响；未提交的天完全不动）
+    const stopDeficit =
+      preservePrevStops && prevDay && draftDay
+        ? prevDay.stops.length - resolvedStops.length
+        : 0;
+    if (prevDay && stopDeficit > 0) {
+      const submittedPoiIds = new Set(resolvedStops.map((s) => s.poi_id));
+      const missingPrevStops = pickMissingPrevStops(prevDay.stops, submittedPoiIds, false).slice(
+        0,
+        stopDeficit
+      );
+      if (missingPrevStops.length > 0) {
+        const toMinutes = (t?: string) => {
+          const m = /^(\d{1,2}):(\d{2})$/.exec((t || '').trim());
+          return m ? Number(m[1]) * 60 + Number(m[2]) : Number.POSITIVE_INFINITY;
+        };
+        const orderIndex = new Map<StopItem, number>();
+        resolvedStops.forEach((s, i) => orderIndex.set(s, i));
+        const usedIds = new Set(resolvedStops.map((s) => s.id));
+        const restored = missingPrevStops.map((ps) => {
+          let id = ps.id;
+          for (let n = 1; usedIds.has(id); n++) id = `${ps.id}__keep${n}`;
+          usedIds.add(id);
+          return { ...ps, id };
+        });
+        const merged = [...resolvedStops, ...restored];
+        merged.sort((a, b) => {
+          const byTime = toMinutes(a.start_time) - toMinutes(b.start_time);
+          if (byTime !== 0) return byTime;
+          return (
+            (orderIndex.get(a) ?? Number.POSITIVE_INFINITY) -
+            (orderIndex.get(b) ?? Number.POSITIVE_INFINITY)
+          );
+        });
+        resolvedStops.length = 0;
+        resolvedStops.push(...merged);
+      }
     }
 
     let autoClusterTheme = '';
@@ -1999,6 +2043,13 @@ export async function chatAdjustTripWithAgent(
     : currentPlan.days.length;
 
   const normalizedStart = normalizeDateStr(currentPlan.start_date);
+  // 仅当用户没有明确要求删点/精简时，才启用"补回被漏掉的原有站点"门禁
+  const allowsStopReduction =
+    decision.editActions.includes('remove_stop') ||
+    decision.editActions.includes('resize_days') ||
+    /(?:精简|删|去掉|移除|取消|少一点|少一些|太赶|太累|走不动|减少|缩减|砍掉|拿掉)/.test(
+      message
+    );
   const updatedDays = await materializeDaysFromSubmission({
     submission: safeSubmission,
     displayCity: currentPlan.city,
@@ -2010,6 +2061,7 @@ export async function chatAdjustTripWithAgent(
     accommodationLabel: currentPlan.days[0]?.hotel?.type ?? '舒适型酒店',
     registry,
     previousDays: currentPlan.days,
+    preservePrevStops: !allowsStopReduction,
     signal,
     onStage: hooks?.onStage,
   });

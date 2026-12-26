@@ -7,6 +7,7 @@ import {
   Loader2,
   Lock,
   MapPin,
+  PanelRight,
   Send,
   Sparkles,
   StopCircle,
@@ -25,11 +26,14 @@ interface ChatAssistantPanelProps {
   mobileFullScreen?: boolean;
   /** 移动端半屏抽屉关闭回调 */
   onCloseDrawer?: () => void;
+  /** 桌面端右侧侧栏：点击对话中的地点时不关闭面板，保持「边聊边看行程」 */
+  keepOpenOnEntitySelect?: boolean;
 }
 
 export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
   mobileFullScreen = false,
   onCloseDrawer,
+  keepOpenOnEntitySelect = false,
 }) => {
   const messages = useChatStore((s) => s.messages);
   const isSending = useChatStore((s) => s.isSending);
@@ -49,6 +53,7 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
   const fallbackReason = useTripStore((s) => s.fallbackReason);
   const setSelectedStopId = useTripStore((s) => s.setSelectedStopId);
   const setMobileChatOpen = useTripStore((s) => s.setMobileChatOpen);
+  const setDesktopAiDock = useTripStore((s) => s.setDesktopAiDock);
   const undoLastChange = useTripStore((s) => s.undoLastChange);
 
   const [input, setInput] = useState('');
@@ -161,6 +166,19 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
         )}
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* 桌面端行内面板一键升级为右侧常驻侧栏：输入更长、消息更多，同时左侧行程全程可见 */}
+          {!mobileFullScreen && (
+            <button
+              type="button"
+              onClick={() => setDesktopAiDock(true)}
+              title="在右侧展开 AI 侧栏，与行程规划同屏对照"
+              className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-600 hover:text-blue-600 hover:border-blue-300 transition"
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+              展开侧栏
+            </button>
+          )}
+
           {selectedStop && (
             <div className="flex items-center gap-1 bg-blue-50 border border-blue-200 text-blue-700 px-2 py-0.5 rounded-full text-[11px] max-w-[155px]">
               <MapPin className="w-3 h-3 shrink-0" />
@@ -295,7 +313,9 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
                               content={m.content}
                               plan={tripPlan}
                               onAfterSelectEntity={
-                                mobileFullScreen ? handleCloseDrawer : undefined
+                                mobileFullScreen && !keepOpenOnEntitySelect
+                                  ? handleCloseDrawer
+                                  : undefined
                               }
                             />
                           ) : null}
@@ -342,7 +362,7 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
                             )}
                           </div>
 
-                          {mobileFullScreen && (
+                          {mobileFullScreen && !keepOpenOnEntitySelect && (
                             <button
                               type="button"
                               onClick={handleCloseDrawer}

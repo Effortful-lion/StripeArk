@@ -112,6 +112,8 @@ function getStepBadgeStyle(kind: RouteTransferStep['kind']): {
 
 export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
   const selectedStopId = useTripStore((s) => s.selectedStopId);
+  const aiUpdatedDayIndex = useTripStore((s) => s.aiUpdatedDayIndex);
+  const articleRef = React.useRef<HTMLElement | null>(null);
   const isGeneratingPlan = useTripStore((s) => s.isGeneratingPlan);
   const recalculating = useTripStore(
     (s) => Boolean(s.recalculatingDays[day.day_index])
@@ -142,6 +144,12 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
     null
   );
 
+  // AI 微调落地后：滚动定位到被改动的那一天，避免用户在长行程里"找不到改哪了"
+  React.useEffect(() => {
+    if (aiUpdatedDayIndex !== day.day_index) return;
+    articleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [aiUpdatedDayIndex, day.day_index]);
+
   const editLocked = isGeneratingPlan || isChatSending;
   const color = getDayColor(day.day_index);
   const stamina = computeDayStamina(day);
@@ -154,7 +162,14 @@ export const DayTimeline: React.FC<DayTimelineProps> = ({ day }) => {
   const routeChainSummary = day.stops.map((s) => s.name).join(' → ');
 
   return (
-    <article className="bg-white border border-slate-200/90 rounded-2xl p-3.5 sm:p-4 shadow-sm space-y-3">
+    <article
+      ref={articleRef}
+      className={`bg-white border rounded-2xl p-3.5 sm:p-4 shadow-sm space-y-3 transition ${
+        aiUpdatedDayIndex === day.day_index
+          ? 'border-blue-400 ring-2 ring-blue-200/80'
+          : 'border-slate-200/90'
+      }`}
+    >
       {/* 当日标题、路线串联速览链、顺路优化按钮与交通方式切换 */}
       <div className="space-y-2 pb-2.5 border-b border-slate-100">
         <div className="flex flex-wrap items-center justify-between gap-2">

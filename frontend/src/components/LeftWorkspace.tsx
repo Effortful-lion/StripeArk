@@ -34,6 +34,7 @@ export const LeftWorkspace: React.FC = () => {
   const activeDayIndex = useTripStore((s) => s.activeDayIndex);
   const workspaceTab = useTripStore((s) => s.workspaceTab);
   const itinerarySubView = useTripStore((s) => s.itinerarySubView);
+  const desktopAiDock = useTripStore((s) => s.desktopAiDock);
 
   const setActiveDayIndex = useTripStore((s) => s.setActiveDayIndex);
   const setWorkspaceTab = useTripStore((s) => s.setWorkspaceTab);
@@ -379,8 +380,9 @@ export const LeftWorkspace: React.FC = () => {
         )}
       </div>
 
-      {/* 桌面端（>= lg）底部常驻 AI 微调面板；移动端通过底部常驻发光胶囊唤起半屏抽屉 */}
-      <div className="hidden lg:block shrink-0 no-print">
+      {/* 桌面端（>= lg）底部常驻 AI 微调面板；移动端通过底部常驻发光胶囊唤起半屏抽屉。
+          右侧 AI 侧栏打开时让位给侧栏，避免同一个输入框出现两次 */}
+      <div className={desktopAiDock ? 'hidden' : 'hidden lg:block shrink-0 no-print'}>
         <ChatAssistantPanel />
       </div>
     </div>

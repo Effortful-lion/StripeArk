@@ -137,6 +137,21 @@ export function sanitizeAssistantOutput(
 }
 
 /**
+ * 代码级「不可静默删点」门禁：
+ * 当用户并未要求删除/精简时，模型提交的某天若漏掉了原行程中的站点（典型如
+ * "把第一天排满一点" 却被替换成 1 个景点），把这些被遗漏的原有站点挑出来原样补回，
+ * 保证任何一次微调都不会把用户已有的景点"改少"。
+ */
+export function pickMissingPrevStops<T extends { poi_id?: string }>(
+  prevStops: T[],
+  submittedPoiIds: ReadonlySet<string>,
+  allowRemoval: boolean
+): T[] {
+  if (allowRemoval || prevStops.length === 0) return [];
+  return prevStops.filter((ps) => Boolean(ps.poi_id) && !submittedPoiIds.has(ps.poi_id as string));
+}
+
+/**
  * 代码级工具白名单校验：当前 Skill 不允许调用的工具直接拦截拒绝
  */
 export function isToolAllowedForSkill(

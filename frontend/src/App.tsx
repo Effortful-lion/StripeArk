@@ -41,6 +41,10 @@ export const App: React.FC = () => {
   const itinerarySubView = useTripStore((s) => s.itinerarySubView);
   const mobileSheetSnap = useTripStore((s) => s.mobileSheetSnap);
   const isMobileChatOpen = useTripStore((s) => s.isMobileChatOpen);
+  const desktopAiDock = useTripStore((s) => s.desktopAiDock);
+  const desktopMapCollapsed = useTripStore((s) => s.desktopMapCollapsed);
+  const setDesktopAiDock = useTripStore((s) => s.setDesktopAiDock);
+  const toggleDesktopMapCollapsed = useTripStore((s) => s.toggleDesktopMapCollapsed);
   const toastNotice = useTripStore((s) => s.toastNotice);
 
   const setMobileSheetSnap = useTripStore((s) => s.setMobileSheetSnap);
@@ -225,18 +229,35 @@ export const App: React.FC = () => {
         移动端（< lg）：对标携程「上图下表」半屏联动抽屉 —— 顶部露出实时联动的活地图，底部为可上推/下拉的圆角行程抽屉，MapCanvas 全程单实例零重建！
       */}
       <main className="flex-1 relative flex flex-col lg:flex-row min-h-0 overflow-hidden print-full-width">
-        {/* 地图层：移动端排在上方（随抽屉档位平滑伸缩高度），桌面端排在右侧 flex-1 */}
+        {/* 地图层：移动端排在上方（随抽屉档位平滑伸缩高度），桌面端排在右侧 flex-1（可一键收起让位给行程与 AI 侧栏） */}
         <div
-          className={`order-1 lg:order-2 w-full ${mobileMapHeightCls} lg:h-full lg:flex-1 shrink-0 lg:shrink min-h-0 transition-[height] duration-200 ease-out no-print`}
+          className={`order-1 lg:order-3 relative w-full ${mobileMapHeightCls} lg:h-full lg:flex-1 shrink-0 lg:shrink min-h-0 transition-[height] duration-200 ease-out no-print ${
+            desktopMapCollapsed ? 'lg:hidden' : ''
+          }`}
         >
           <MapCanvas />
+          {tripPlan && (
+            <button
+              type="button"
+              onClick={toggleDesktopMapCollapsed}
+              title="收起地图，把宽度让给行程与 AI 侧栏"
+              className="hidden lg:inline-flex absolute top-3 right-3 z-20 items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/95 backdrop-blur shadow-sm border border-slate-200 text-[11px] font-semibold text-slate-600 hover:text-blue-600 hover:border-blue-300 transition"
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              收起地图
+            </button>
+          )}
         </div>
 
         {/* 工作台层：移动端排在下方圆角抽屉（全屏地图态收起），桌面端排在左侧固定宽栏 */}
         <div
           className={`order-2 lg:order-1 ${
             tripPlan && mobileSheetSnap === 'map' ? 'hidden' : 'flex'
-          } lg:flex flex-col w-full lg:w-[470px] xl:w-[510px] flex-1 lg:flex-none lg:h-full lg:border-r border-slate-200 shrink-0 min-h-0 overflow-hidden bg-white lg:bg-slate-50 ${
+          } lg:flex flex-col w-full ${
+            desktopMapCollapsed
+              ? 'lg:w-auto lg:flex-1 xl:w-auto'
+              : 'lg:w-[470px] xl:w-[510px] lg:flex-none'
+          } flex-1 lg:h-full lg:border-r border-slate-200 shrink-0 min-h-0 overflow-hidden bg-white lg:bg-slate-50 ${
             tripPlan
               ? 'rounded-t-2xl lg:rounded-none shadow-[0_-6px_24px_rgba(15,23,42,0.12)] lg:shadow-none -mt-2 lg:mt-0 z-10'
               : ''
@@ -299,6 +320,22 @@ export const App: React.FC = () => {
             <LeftWorkspace />
           </div>
         </div>
+
+        {/* 桌面端 AI 侧栏：与左侧行程规划并排，边微调边看到线路与预算变化 */}
+        {tripPlan && desktopAiDock && (
+          <div
+            data-testid="desktop-ai-dock"
+            className="hidden lg:flex order-3 lg:order-2 w-[360px] xl:w-[400px] flex-col min-h-0 border-r border-slate-200 bg-white no-print"
+          >
+            <ChatAssistantPanel
+              mobileFullScreen
+              keepOpenOnEntitySelect
+              onCloseDrawer={() => setDesktopAiDock(false)}
+            />
+          </div>
+        )}
+
+
 
         {/* 移动端底部常驻发光悬浮胶囊：「继续问 AI 调整线路」 + 「+」快捷加站（对标视频 01:28 ~ 02:25） */}
         {tripPlan && mobileSheetSnap !== 'map' && !isMobileChatOpen && (

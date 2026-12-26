@@ -23,6 +23,8 @@ const ACTION_PLAYBOOK_NOTES: Record<EditActionKind, string> = {
     '【切换市内交通步骤】无需搜索新点！保持目标天现有 keep_* 站点列表不变，将对应天的 transportation 字段改为目标方式（driving/subway/bus/walking/transit），立即调用 submit_trip_plan。',
   change_pace:
     '【调整节奏强度步骤】若嫌太赶/太累，将目标天精简至 2 个核心景点 + 1~2 顿正餐；若想更紧凑，先调 search_more_places 补充 1~2 个同片区高分点插入，随后调用 submit_trip_plan。',
+  enrich_day:
+    '【充实当日行程步骤】必须原样保留目标天快照里的全部 keep_* 站点（一个都不能少、顺序可微调），再调用 search_more_places 补充 1~3 个同片区高分景点/餐饮 ref_* 穿插进当天时间轴，最后调用 submit_trip_plan；提交的 stops 数量必须 ≥ 原有站点数。',
   change_hotel:
     '【更换住宿步骤】先调用 search_more_places 检索目标商圈或档次的酒店/民宿获取 ref_*，更新对应天的 hotel_ref_id（保留当天 keep_* 站点列表），立即调用 submit_trip_plan。',
   resize_days:
@@ -95,6 +97,7 @@ export function buildEditItineraryMessages(params: {
   const skillRules = `【edit_itinerary 执行规范】
 ${actionNotes}
 ${dayLockRule}
+【不可静默删点（强制）】除非用户明确要求删除/精简某天，任何修改后目标天的站点数量都不得少于原行程；快照中的 keep_* 站点必须原样保留，绝不能用一个或少数几个新站点整体替换整天日程。
 【工具与输出硬契约】
 1. 所有站点与酒店的 ref_id 必须来自下方快照中的 keep_* 或 search_more_places 返回的 ref_*，严禁自造 ID 或手写经纬度。
 2. submit_trip_plan 必填字段：reply（给用户的简明中文修改说明，用真实地点名，禁出现 ref_*/keep_*） + days[{ day_index, description, transportation?, hotel_ref_id?, stops[{ ref_id, kind("attraction"|"meal"), meal_type?, visit_duration, cost, description }] }]。

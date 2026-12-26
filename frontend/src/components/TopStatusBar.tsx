@@ -10,6 +10,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Map as MapIcon,
   MoreHorizontal,
   RefreshCw,
   Share2,
@@ -36,6 +37,8 @@ export const TopStatusBar: React.FC = () => {
   const healthChecking = useTripStore((s) => s.healthChecking);
   const healthError = useTripStore((s) => s.healthError);
   const undoStack = useTripStore((s) => s.undoStack);
+  const desktopMapCollapsed = useTripStore((s) => s.desktopMapCollapsed);
+  const toggleDesktopMapCollapsed = useTripStore((s) => s.toggleDesktopMapCollapsed);
   const isGeneratingPlan = useTripStore((s) => s.isGeneratingPlan);
   const modelSource = useTripStore((s) => s.modelSource);
   const fallbackReason = useTripStore((s) => s.fallbackReason);
@@ -213,6 +216,18 @@ export const TopStatusBar: React.FC = () => {
               <Undo2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">撤销 ({undoStack.length})</span>
               <span className="sm:hidden text-[11px] font-bold">{undoStack.length}</span>
+            </button>
+          )}
+
+          {tripPlan && desktopMapCollapsed && (
+            <button
+              type="button"
+              onClick={toggleDesktopMapCollapsed}
+              title="重新展开 3D 地图"
+              className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 border border-slate-200 transition"
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">展开地图</span>
             </button>
           )}
 

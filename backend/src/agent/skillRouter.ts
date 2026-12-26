@@ -20,6 +20,7 @@ export type EditActionKind =
   | 'change_pace'
   | 'change_hotel'
   | 'resize_days'
+  | 'enrich_day'
   | 'general_edit';
 
 export interface SkillRouteDecision {
@@ -177,6 +178,15 @@ function detectEditActions(message: string): {
     )
   ) {
     actions.add('change_pace');
+  }
+
+  // 充实当日行程（"排满一点 / 多安排两个景点 / 行程太少了"）：必须保留原有站点并只做增补
+  if (
+    /(?:排(?:得|的)?(?:再|更)?(?:满|多|丰富|充实)|(?:更|再)(?:满|丰富|充实)|多(?:加|排|安排|塞|放)(?:一|几|两|三|\d)?(?:个|家|处|点|些)?|(?:景点|行程|安排)(?:太|有点|有些)少|(?:景点|行程)(?:太|有点|有些)空|不够玩|充实一下|丰富一下|多点(?:景点|内容|玩法))/.test(
+      message
+    )
+  ) {
+    actions.add('enrich_day');
   }
 
   // 换酒店住宿

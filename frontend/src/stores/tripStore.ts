@@ -332,6 +332,12 @@ export interface TripStoreState {
   mobileSheetSnap: 'half' | 'expanded' | 'map';
   /** 移动端悬浮「继续问 AI 调整线路」抽屉开关 */
   isMobileChatOpen: boolean;
+  /** 桌面端（>= lg）右侧常驻 AI 侧栏：与行程规划同屏，边聊边看改动 */
+  desktopAiDock: boolean;
+  /** 桌面端地图是否收起（把宽度让给行程与 AI 侧栏） */
+  desktopMapCollapsed: boolean;
+  /** AI 刚改动的那一天：列表高亮并自动滚动定位，几秒后自动消除 */
+  aiUpdatedDayIndex: number | null;
   isFormModalOpen: boolean;
   /** 一键复用历史行程时的表单预填参数；打开表单后消费一次即清空 */
   formPrefill: TripPlanRequest | null;
@@ -343,6 +349,8 @@ export interface TripStoreState {
   setMobileTab: (tab: 'itinerary' | 'map' | 'chat') => void;
   setMobileSheetSnap: (snap: 'half' | 'expanded' | 'map') => void;
   setMobileChatOpen: (open: boolean) => void;
+  setDesktopAiDock: (open: boolean) => void;
+  toggleDesktopMapCollapsed: () => void;
   setToastNotice: (msg: string | null) => void;
   /** 接收 SSE done / 独立 model_source 事件中的模型来源字段并归一化 */
   setModelSourceMeta: (meta?: ModelSourceMeta | null) => void;
@@ -464,6 +472,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   mobileTab: 'itinerary',
   mobileSheetSnap: 'half',
   isMobileChatOpen: false,
+  desktopAiDock: false,
+  desktopMapCollapsed: false,
+  aiUpdatedDayIndex: null,
   isFormModalOpen: !hasBootAuthToken && !initialGuestPlan,
   formPrefill: null,
   addingPoiForDayIndex: null,
@@ -482,6 +493,17 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       mobileTab: snap === 'map' ? 'map' : 'itinerary',
     }),
   setMobileChatOpen: (open) => set({ isMobileChatOpen: open }),
+  setDesktopAiDock: (open) =>
+    set((s) => ({
+      desktopAiDock: open,
+      // 窄屏（<1280）打开侧栏时自动收起地图，避免三栏把行程挤成一条缝
+      desktopMapCollapsed:
+        open && typeof window !== 'undefined' && window.innerWidth < 1280
+          ? true
+          : s.desktopMapCollapsed,
+    })),
+  toggleDesktopMapCollapsed: () =>
+    set((s) => ({ desktopMapCollapsed: !s.desktopMapCollapsed })),
   setToastNotice: (msg) => set({ toastNotice: msg }),
   setModelSourceMeta: (meta) => set(resolveModelSourceMeta(meta)),
   resetModelSource: () => set({ modelSource: 'local', fallbackReason: null }),
@@ -944,13 +966,33 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       get().savedPlans,
       ownerId
     );
+    const changedDayIndex =
+      focusDayIndex ??
+      normalized.days.find((d) => {
+        const before = prev?.days.find((p) => p.day_index === d.day_index);
+        if (!before) return true;
+        return (
+          before.transportation !== d.transportation ||
+          before.stops.map((s) => s.poi_id).join('>') !==
+            d.stops.map((s) => s.poi_id).join('>')
+        );
+      })?.day_index ??
+      null;
     set({
       tripPlan: normalized,
       savedPlans: nextSaved,
       undoStack: nextUndo,
       activeDayIndex: focusDayIndex ?? get().activeDayIndex,
+      aiUpdatedDayIndex: changedDayIndex,
       toastNotice: 'AI 已更新行程与地图路线（已同步保存，支持一键撤销）',
     });
+    if (changedDayIndex !== null) {
+      window.setTimeout(() => {
+        if (get().aiUpdatedDayIndex === changedDayIndex) {
+          set({ aiUpdatedDayIndex: null });
+        }
+      }, 4000);
+    }
   },
 
   undoLastChange: () => {

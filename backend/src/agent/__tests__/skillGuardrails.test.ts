@@ -8,6 +8,7 @@ import { makeTestPlan } from '../../utils/__tests__/fixture.ts';
 import {
   enforceAllowedDayMutations,
   isToolAllowedForSkill,
+  pickMissingPrevStops,
   sanitizeAssistantOutput,
   sanitizeUntrustedPoiText,
 } from '../guardrails.ts';
@@ -520,5 +521,200 @@ describe('「行迹」统一 Base + 五类 Skill 路由 + 代码硬门禁 7 大�
     expect(qaMessagesJson).not.toContain('keep_d1_s1');
     expect(qaMessagesJson).toContain('暂无实时天气预报数据');
     expect(qaMessagesJson).toContain('营业时间:[数据未返回]');
+  });
+});
+
+describe('微调意图识别与「不可静默删点」门禁', () => {
+  it('“把第一天排满一点/多安排几个景点”必须进入 edit_itinerary 并标记 enrich_day', () => {
+    const plan = makeTwoDayPlan();
+    for (const message of [
+      '把第一天的行程给我排的满一点，排的多一点',
+      '第一天多安排两个景点',
+      '第一天行程太少了，再丰富一点',
+    ]) {
+      const decision = routeChatSkill({ message, plan });
+      expect(decision.skill, message).toBe('edit_itinerary');
+      expect(decision.editActions, message).toContain('enrich_day');
+      expect(decision.lockedTargetDays, message).toEqual([1]);
+    }
+  });
+
+  it('明确要求删点/精简时不应误判为 enrich_day', () => {
+    const plan = makeTwoDayPlan();
+    const decision = routeChatSkill({
+      message: '第一天排得太满了，删掉一个景点',
+      plan,
+    });
+    expect(decision.skill).toBe('edit_itinerary');
+    expect(decision.editActions).toContain('remove_stop');
+    expect(decision.editActions).not.toContain('enrich_day');
+  });
+
+  it('pickMissingPrevStops 只在允许补回时返回被漏掉的原有站点', () => {
+    const prevStops = [
+      { poi_id: 'A', start_time: '09:00' },
+      { poi_id: 'B', start_time: '12:00' },
+      { poi_id: 'C', start_time: '15:00' },
+    ];
+    const submittedPoiIds = new Set(['A']);
+    expect(pickMissingPrevStops(prevStops, submittedPoiIds, false).map((s) => s.poi_id)).toEqual([
+      'B',
+      'C',
+    ]);
+    expect(pickMissingPrevStops(prevStops, submittedPoiIds, true)).toEqual([]);
+  });
+});
+
+describe('微调「越改越少」回归验证', () => {
+  const savedEnv = new Map<string, string | undefined>();
+  let tempDir: string | null = null;
+
+  function setEnv(key: string, val: string) {
+    if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
+    process.env[key] = val;
+  }
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xingji-shrink-test-'));
+    closeCacheDb();
+    setEnv('SQLITE_CACHE_PATH', path.join(tempDir, 'amap_cache.sqlite'));
+    setEnv('LLM_API_KEY', 'test-llm-key');
+    setEnv('LLM_BASE_URL', ['ht', 'tp://mock-llm.local/v1'].join(''));
+    setEnv('LLM_MODEL', 'qwen3:14b');
+    setEnv('AMAP_WEB_SERVICE_KEY', 'test-amap-key');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    closeCacheDb();
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = null;
+    }
+  });
+
+  it('用户要求「第一天排满一点」，模型只提交 1 个站点时，原有 2 个站点必须被代码门禁保留', async () => {
+    const plan = makeTwoDayPlan();
+    const encoder = new TextEncoder();
+    const shrinkArgs = JSON.stringify({
+      reply: '已把第一天安排得更满一些。',
+      days: [
+        {
+          day_index: 1,
+          description: '第一天精选路线',
+          stops: [
+            {
+              ref_id: 'keep_d1_s1',
+              kind: 'attraction',
+              visit_duration: 90,
+              cost: 30,
+              description: '只剩钟楼',
+            },
+          ],
+        },
+      ],
+    });
+
+    vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/config/district')) {
+        return new Response(
+          JSON.stringify({
+            status: '1',
+            districts: [
+              {
+                adcode: '610100',
+                citycode: '029',
+                name: '西安市',
+                level: 'city',
+                center: '108.948024,34.263161',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/direction/driving')) {
+        return new Response(
+          JSON.stringify({
+            status: '1',
+            route: {
+              paths: [
+                {
+                  distance: '1500',
+                  duration: '300',
+                  steps: [{ polyline: '108.94702,34.25943;108.94647,34.25249' }],
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/chat/completions')) {
+        const reqObj = JSON.parse(String(init?.body || '{}')) as { stream?: boolean };
+        if (!reqObj.stream) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'call_shrink',
+                        type: 'function',
+                        function: { name: 'submit_trip_plan', arguments: shrinkArgs },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const sse = `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_shrink',
+                    function: { name: 'submit_trip_plan', arguments: shrinkArgs },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\ndata: [DONE]\n\n`;
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(sse));
+              c.close();
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        );
+      }
+      throw new Error(`未预期的 URL: ${urlStr}`);
+    });
+
+    const result = await chatAdjustTripWithAgent({
+      message: '把第一天的行程给我排的满一点，排的多一点',
+      trip_plan: plan,
+      history: [],
+    });
+
+    expect(result.updated).toBe(true);
+    expect(result.trip_plan.days[0].stops.map((s) => s.name)).toEqual([
+      '西安钟楼',
+      '西安城墙',
+    ]);
+    expect(result.trip_plan.days[1].stops.map((s) => s.name)).toEqual(
+      plan.days[1].stops.map((s) => s.name)
+    );
   });
 });
