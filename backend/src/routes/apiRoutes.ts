@@ -9,6 +9,7 @@ import {
   type RouteCalcRequest,
   type ShareCreateRequest,
   type TripChatRequest,
+  type TripChatData,
   type TripPlanRequest,
   USER_API_ENDPOINTS,
   type AuthLoginRequest,
@@ -33,6 +34,7 @@ import { searchIntercityTrains } from '../services/trainSearch.ts';
 import { searchIntercityFlights } from '../services/flightSearch.ts';
 import {
   BackendError,
+  appendBackendLog,
   createRequestAbortSignal,
   readJsonBody,
   sendApiSuccess,
@@ -73,6 +75,7 @@ import {
   loginUser,
   registerUser,
   saveTrip,
+  syncTripPlan,
   sendEmailVerificationCode,
   updateProfile,
   verifyJwt,
@@ -80,6 +83,38 @@ import {
 import { MailerError } from '../services/mailer.ts';
 
 const POI_DETAIL_PREFIX = '/api/map/poi/';
+
+/**
+ * 对话微调成功后把最新行程同步进历史库，保证「登录后看到的就是改过的版本」。
+ * 游客没有账号归属，跳过（登录时前端会认领最新会话行程）。
+ * 保存失败不静默：直接返回明确错误，额度会随失败一并退还。
+ */
+function persistChatUpdatedPlan(
+  userId: string | null | undefined,
+  result: TripChatData
+): void {
+  if (!userId || !result.updated || !result.trip_plan) return;
+  try {
+    const outcome = syncTripPlan(userId, result.trip_plan);
+    if (outcome === 'conflict') {
+      appendBackendLog('WARN', 'chat_plan_persist_conflict', {
+        userId,
+        planId: result.trip_plan.plan_id,
+      });
+    }
+  } catch (err) {
+    appendBackendLog('ERROR', 'chat_plan_persist_failed', {
+      userId,
+      planId: result.trip_plan.plan_id,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    throw new BackendError(
+      'TRIP_PERSIST_FAILED',
+      '行程已更新但保存到历史规划失败，请重试（本次不扣次数）',
+      500
+    );
+  }
+}
 
 export async function dispatchApiRequest(
   req: IncomingMessage,
@@ -163,6 +198,7 @@ export async function dispatchApiRequest(
       );
       try {
         const result = await chatAdjustTripWithAgent(body, signal);
+        persistChatUpdatedPlan(identity.userId, result);
         sendApiSuccess(res, result);
       } catch (err) {
         // 对话调行程失败时归还额度
@@ -233,6 +269,7 @@ export async function dispatchApiRequest(
           onTextDelta: sse.sendDelta,
           onModelSource: sse.sendModelSource,
         });
+        persistChatUpdatedPlan(identity.userId, result);
         sse.sendDone(result);
       } catch (err) {
         // 对话调行程失败时归还额度
