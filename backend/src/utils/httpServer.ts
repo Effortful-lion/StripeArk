@@ -28,20 +28,46 @@ function sanitizeLogMeta(meta?: Record<string, unknown>): Record<string, unknown
   return out;
 }
 
+export type BackendLogLevel = 'INFO' | 'WARN' | 'ERROR';
+
+export interface BackendLogEntry {
+  ts: string;
+  level: BackendLogLevel;
+  event: string;
+  [key: string]: unknown;
+}
+
+const RESERVED_LOG_KEYS = new Set(['ts', 'level', 'event']);
+
+/**
+ * 组装持久化日志条目：ts/level/event 为保留字段，meta 中同名键不会覆盖它们。
+ */
+export function buildBackendLogEntry(
+  level: BackendLogLevel,
+  event: string,
+  meta?: Record<string, unknown>,
+  ts: string = new Date().toISOString()
+): BackendLogEntry {
+  const entry: BackendLogEntry = { ts, level, event };
+  const sanitized = sanitizeLogMeta(meta);
+  if (sanitized) {
+    for (const [k, v] of Object.entries(sanitized)) {
+      if (RESERVED_LOG_KEYS.has(k)) continue;
+      entry[k] = v;
+    }
+  }
+  return entry;
+}
+
 /**
  * 持久化诊断日志（落盘至 backend/data/backend.log，自动脱敏密钥并限制文件体积）
  */
 export function appendBackendLog(
-  level: 'INFO' | 'WARN' | 'ERROR',
+  level: BackendLogLevel,
   event: string,
   meta?: Record<string, unknown>
 ): void {
-  const entry = {
-    ts: new Date().toISOString(),
-    level,
-    event,
-    ...(sanitizeLogMeta(meta) ?? {}),
-  };
+  const entry = buildBackendLogEntry(level, event, meta);
   const line = `${JSON.stringify(entry)}\n`;
 
   // 单测环境不落生产日志、不刷屏

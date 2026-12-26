@@ -625,6 +625,42 @@ export function deleteTrip(userId: string, tripId: string): void {
   }
 }
 
+/**
+ * AI 对话微调成功后把最新行程同步进历史库：
+ * - 该 id 已在当前用户名下：只刷新 plan_json / updated_at，保留用户自定义标题；
+ * - 尚未入库：按默认标题插入（例如登录后首次微调而云端保存曾失败）；
+ * - 该 id 属于其它账号：不覆盖，返回 'conflict'。
+ */
+export function syncTripPlan(
+  userId: string,
+  plan: TripPlan
+): 'updated' | 'inserted' | 'conflict' {
+  if (
+    !plan ||
+    typeof plan !== 'object' ||
+    !Array.isArray(plan.days) ||
+    typeof plan.plan_id !== 'string' ||
+    !plan.plan_id.trim()
+  ) {
+    throw new BackendError('INVALID_PARAMS', '行程数据不合法', 400);
+  }
+  const database = ensureDb();
+  const existing = database
+    .prepare('SELECT user_id FROM trips WHERE id = ?')
+    .get(plan.plan_id) as { user_id: string } | undefined;
+
+  if (existing) {
+    if (existing.user_id !== userId) return 'conflict';
+    database
+      .prepare('UPDATE trips SET plan_json = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(JSON.stringify(plan), nowIso(), plan.plan_id, userId);
+    return 'updated';
+  }
+
+  saveTrip(userId, plan);
+  return 'inserted';
+}
+
 const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const MAX_SHARED_SNAPSHOTS = 5000;
 

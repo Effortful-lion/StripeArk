@@ -85,7 +85,7 @@ bash ./dev.sh
 
 ## 工程加固与验证（近期）
 
-- 前后端均接入 Vitest：`cd backend && npm test`（81 条）、`cd frontend && npm test`（37 条）。
+- 前后端均接入 Vitest：`cd backend && npm test`（87 条）、`cd frontend && npm test`（37 条）。
 - 全部写接口接入 zod 运行时入参校验；错误响应带请求关联 ID `X-Request-Id`，内部异常详情只进日志。
 - 大模型调用带独立超时、有限退避重试、取消传播与结构化用量日志（`backend/data/backend.log` 的 `llm_call` / `llm_retry` / `llm_call_failed` / `llm_call_cancelled`）；本地模型输出失效（HTTP 失败、无 `tool_calls`、参数 JSON 非法、行程结构校验失败、输出被截断）时同轮自动切换 `LLM_FALLBACK_*` 云端模型，SSE 会带上 `model_source` 与 `fallback_reason`。
 - 工程加固第一批证据：[docs/交接证据/工程加固第一批-测试校验与防护-20261223.md](docs/交接证据/工程加固第一批-测试校验与防护-20261223.md)。
