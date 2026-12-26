@@ -637,6 +637,22 @@ async function resolveViaGeocode(
   };
 }
 
+export function buildResolvedDestinationContextMeta(
+  input: string,
+  ctx: DestinationContext
+): Record<string, unknown> {
+  return {
+    input,
+    resolvedInput: ctx.resolvedInput,
+    adcode: ctx.adcode,
+    cityName: ctx.cityName,
+    districtName: ctx.districtName,
+    destination_level: ctx.level,
+    isTownOrSpot: ctx.isTownOrSpot,
+    usedContextDisambiguation: Boolean(ctx.usedContextDisambiguation),
+  };
+}
+
 /**
  * 三级目的地判定与跨省市同名消歧：
  * 1. 优先查高德 `/v3/config/district` 行政区划字典：市级名（如“南京”、“西安”、“大同”）直接锁定 `level=city`，绝不与同名道路（“南京路”）或外省同名区（“牡丹江西安区”）混淆；
@@ -688,16 +704,11 @@ export async function resolveDestinationContext(
         TTL_POI
       );
     }
-    appendBackendLog('INFO', 'resolved_destination_context', {
-      input: clean,
-      resolvedInput: ctx.resolvedInput,
-      adcode: ctx.adcode,
-      cityName: ctx.cityName,
-      districtName: ctx.districtName,
-      level: ctx.level,
-      isTownOrSpot: ctx.isTownOrSpot,
-      usedContextDisambiguation: Boolean(ctx.usedContextDisambiguation),
-    });
+    appendBackendLog(
+      'INFO',
+      'resolved_destination_context',
+      buildResolvedDestinationContextMeta(clean, ctx)
+    );
     return ctx;
   };
 
